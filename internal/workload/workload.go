@@ -1,0 +1,235 @@
+// Package workload seeds a test database and runs a deliberately badly indexed
+// workload against it. It is the fixture for integration tests and for the
+// "apply recommended index, re-run, assert docsExamined drops" check.
+//
+// Every operation carries its scenario name as the command comment, so tests
+// can find it in system.profile and the log. The advisor itself must never
+// rely on comments.
+package workload
+
+import (
+	"context"
+	"fmt"
+	"math/rand/v2"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+)
+
+const (
+	DB          = "advisor_test"
+	numOrders   = 200_000
+	numUsers    = 20_000
+	numCustomer = 10_000
+	runsEach    = 50
+	profileSize = 64 << 20 // default system.profile is 1MB; the workload overflows it
+)
+
+var (
+	statuses = []string{"pending", "paid", "shipped", "delivered", "cancelled"}
+	regions  = []string{"EU", "US", "APAC", "LATAM"}
+	epoch    = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+)
+
+// Scenario is one query pattern. Expect documents what the advisor should
+// report for it; milestone 3/4 tests turn these into assertions.
+type Scenario struct {
+	Name   string
+	Expect string
+	run    func(ctx context.Context, db *mongo.Database, r *rand.Rand) error
+}
+
+// Scenarios lists the workload. Indexes that exist before it runs are created
+// in Seed.
+var Scenarios = []Scenario{
+	{
+		Name:   "A_missing_equality",
+		Expect: "orders: COLLSCAN; create {customerId: 1}",
+		run: func(ctx context.Context, db *mongo.Database, r *rand.Rand) error {
+			return find(ctx, db.Collection("orders"), "A_missing_equality",
+				bson.D{{Key: "customerId", Value: r.IntN(numCustomer)}}, nil, 0)
+		},
+	},
+	{
+		Name:   "B_esr",
+		Expect: "orders: in-memory sort via {status: 1}; create {status: 1, createdAt: -1, total: 1}",
+		run: func(ctx context.Context, db *mongo.Database, r *rand.Rand) error {
+			return find(ctx, db.Collection("orders"), "B_esr",
+				bson.D{{Key: "status", Value: pick(r, statuses)}, {Key: "total", Value: bson.D{{Key: "$gt", Value: 500 + r.IntN(400)}}}},
+				bson.D{{Key: "createdAt", Value: -1}}, 50)
+		},
+	},
+	{
+		Name:   "C_sort_not_covered",
+		Expect: "orders: in-memory sort via {region: 1}; create {region: 1, createdAt: 1}, then {region: 1} is a redundant prefix",
+		run: func(ctx context.Context, db *mongo.Database, r *rand.Rand) error {
+			return find(ctx, db.Collection("orders"), "C_sort_not_covered",
+				bson.D{{Key: "region", Value: pick(r, regions)}}, bson.D{{Key: "createdAt", Value: 1}}, 20)
+		},
+	},
+	{
+		Name:   "D_low_selectivity_index",
+		Expect: "orders: high keysExamined/nReturned via {status: 1}; create {customerId: 1, status: 1} (also covers A)",
+		run: func(ctx context.Context, db *mongo.Database, r *rand.Rand) error {
+			return find(ctx, db.Collection("orders"), "D_low_selectivity_index",
+				bson.D{{Key: "status", Value: pick(r, statuses)}, {Key: "customerId", Value: r.IntN(numCustomer)}}, nil, 0)
+		},
+	},
+	{
+		Name:   "E_aggregate_match_sort",
+		Expect: "orders: create {region: 1, status: 1, total: -1}",
+		run: func(ctx context.Context, db *mongo.Database, r *rand.Rand) error {
+			pipeline := mongo.Pipeline{
+				{{Key: "$match", Value: bson.D{{Key: "region", Value: pick(r, regions)}, {Key: "status", Value: pick(r, statuses)}}}},
+				{{Key: "$sort", Value: bson.D{{Key: "total", Value: -1}}}},
+				{{Key: "$limit", Value: 10}},
+			}
+			cur, err := db.Collection("orders").Aggregate(ctx, pipeline, options.Aggregate().SetComment("E_aggregate_match_sort"))
+			if err != nil {
+				return err
+			}
+			return drain(ctx, cur)
+		},
+	},
+	{
+		Name:   "H_well_indexed",
+		Expect: "users: no recommendation (negative control)",
+		run: func(ctx context.Context, db *mongo.Database, r *rand.Rand) error {
+			users := db.Collection("users")
+			n := r.IntN(numUsers)
+			if err := find(ctx, users, "H_well_indexed", bson.D{{Key: "email", Value: fmt.Sprintf("user%d@example.com", n)}}, nil, 0); err != nil {
+				return err
+			}
+			return find(ctx, users, "H_well_indexed", bson.D{{Key: "username", Value: fmt.Sprintf("user%d", n)}}, nil, 0)
+		},
+	},
+}
+
+// Index scenarios with no queries of their own (F, F', G) live in Seed:
+//   F  users {email: 1} is a prefix of {email: 1, createdAt: 1}: drop as redundant.
+//   F' users unique {username: 1} prefixes {username: 1, createdAt: 1}: must NOT be
+//      flagged redundant, because dropping it loses the unique constraint.
+//   G  users {legacyCode: 1} is never queried: unused.
+
+// Seed drops and recreates DB with deterministic data and the starting
+// indexes, then turns profiling on for DB with a larger system.profile.
+// Profiling stays off while loading so system.profile holds only the workload.
+func Seed(ctx context.Context, client *mongo.Client) error {
+	db := client.Database(DB)
+	if err := db.Drop(ctx); err != nil {
+		return fmt.Errorf("drop %s: %w", DB, err)
+	}
+	if err := profile(ctx, db, 0); err != nil {
+		return err
+	}
+	if err := db.CreateCollection(ctx, "system.profile",
+		options.CreateCollection().SetCapped(true).SetSizeInBytes(profileSize)); err != nil {
+		return fmt.Errorf("create system.profile: %w", err)
+	}
+
+	r := rand.New(rand.NewPCG(42, 42))
+	if err := insert(ctx, db.Collection("orders"), numOrders, func(i int) bson.D {
+		return bson.D{
+			{Key: "customerId", Value: r.IntN(numCustomer)},
+			{Key: "status", Value: pick(r, statuses)},
+			{Key: "region", Value: pick(r, regions)},
+			{Key: "createdAt", Value: epoch.Add(time.Duration(r.IntN(365*24)) * time.Hour)},
+			{Key: "total", Value: 1 + r.Float64()*999},
+		}
+	}); err != nil {
+		return err
+	}
+	if err := insert(ctx, db.Collection("users"), numUsers, func(i int) bson.D {
+		return bson.D{
+			{Key: "email", Value: fmt.Sprintf("user%d@example.com", i)},
+			{Key: "username", Value: fmt.Sprintf("user%d", i)},
+			{Key: "createdAt", Value: epoch.Add(time.Duration(i) * time.Minute)},
+			{Key: "legacyCode", Value: fmt.Sprintf("L%05d", i)},
+		}
+	}); err != nil {
+		return err
+	}
+
+	if _, err := db.Collection("orders").Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "region", Value: 1}}},
+		{Keys: bson.D{{Key: "status", Value: 1}}},
+	}); err != nil {
+		return fmt.Errorf("orders indexes: %w", err)
+	}
+	if _, err := db.Collection("users").Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "email", Value: 1}}},
+		{Keys: bson.D{{Key: "email", Value: 1}, {Key: "createdAt", Value: 1}}},
+		{Keys: bson.D{{Key: "username", Value: 1}}, Options: options.Index().SetUnique(true)},
+		{Keys: bson.D{{Key: "username", Value: 1}, {Key: "createdAt", Value: 1}}},
+		{Keys: bson.D{{Key: "legacyCode", Value: 1}}},
+	}); err != nil {
+		return fmt.Errorf("users indexes: %w", err)
+	}
+	return profile(ctx, db, 1)
+}
+
+// Run executes every scenario runsEach times with deterministic parameters.
+func Run(ctx context.Context, client *mongo.Client) error {
+	db := client.Database(DB)
+	r := rand.New(rand.NewPCG(7, 7))
+	for _, s := range Scenarios {
+		for range runsEach {
+			if err := s.run(ctx, db, r); err != nil {
+				return fmt.Errorf("scenario %s: %w", s.Name, err)
+			}
+		}
+	}
+	return nil
+}
+
+func profile(ctx context.Context, db *mongo.Database, level int) error {
+	cmd := bson.D{{Key: "profile", Value: level}}
+	if level > 0 {
+		cmd = append(cmd, bson.E{Key: "slowms", Value: 0})
+	}
+	if err := db.RunCommand(ctx, cmd).Err(); err != nil {
+		return fmt.Errorf("profile %d: %w", level, err)
+	}
+	return nil
+}
+
+func insert(ctx context.Context, coll *mongo.Collection, n int, doc func(i int) bson.D) error {
+	const batch = 10_000
+	docs := make([]bson.D, 0, batch)
+	for i := range n {
+		docs = append(docs, doc(i))
+		if len(docs) == batch || i == n-1 {
+			if _, err := coll.InsertMany(ctx, docs); err != nil {
+				return fmt.Errorf("insert %s: %w", coll.Name(), err)
+			}
+			docs = docs[:0]
+		}
+	}
+	return nil
+}
+
+func find(ctx context.Context, coll *mongo.Collection, comment string, filter, sort bson.D, limit int64) error {
+	opts := options.Find().SetComment(comment)
+	if sort != nil {
+		opts.SetSort(sort)
+	}
+	if limit > 0 {
+		opts.SetLimit(limit)
+	}
+	cur, err := coll.Find(ctx, filter, opts)
+	if err != nil {
+		return err
+	}
+	return drain(ctx, cur)
+}
+
+func drain(ctx context.Context, cur *mongo.Cursor) error {
+	defer cur.Close(ctx)
+	for cur.Next(ctx) {
+	}
+	return cur.Err()
+}
+
+func pick(r *rand.Rand, s []string) string { return s[r.IntN(len(s))] }
