@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -18,7 +19,8 @@ func readFixture(t *testing.T, version string) ([]Op, Stats) {
 	}
 	defer func() { _ = f.Close() }()
 	var st Stats
-	ops, err := ReadLog(f, &st)
+	var ops []Op
+	err = ReadLog(f, &st, func(op Op) { ops = append(ops, op) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +69,8 @@ func TestReadLogSkipsNonSlowQueryLines(t *testing.T) {
 {"t":{"$date":"2026-01-01T00:00:00.000Z"},"s":"I","c":"NETWORK","id":22943,"ctx":"listener","msg":"Connection accepted","attr":{"note":"\"id\":51803"}}
 `
 	var st Stats
-	ops, err := ReadLog(bytes.NewBufferString(in), &st)
+	var ops []Op
+	err := ReadLog(bytes.NewBufferString(in), &st, func(op Op) { ops = append(ops, op) })
 	if err != nil || len(ops) != 0 || st.Records != 0 {
 		t.Fatalf("ops=%v st=%+v err=%v", ops, st, err)
 	}
@@ -92,8 +95,46 @@ func TestOpenLogGzip(t *testing.T) {
 	}
 	defer func() { _ = f.Close() }()
 	var st Stats
-	ops, err := ReadLog(f, &st)
+	var ops []Op
+	err = ReadLog(f, &st, func(op Op) { ops = append(ops, op) })
 	if err != nil || len(ops) != 11 {
 		t.Fatalf("gzip: %d ops, err %v", len(ops), err)
+	}
+}
+
+// TestReadLogLongLine covers lines longer than the 1MB read buffer, and many
+// lines (several batches across workers).
+func TestReadLogLongLine(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "testdata", "logv2", "mongod-8.2.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var slow []byte
+	for _, l := range bytes.SplitAfter(data, []byte("\n")) {
+		if bytes.Contains(l, []byte(`"comment":"A_missing_equality"`)) {
+			slow = l
+		}
+	}
+	long := bytes.Replace(slow, []byte(`"type":"command",`),
+		[]byte(`"type":"command","pad":"`+strings.Repeat("x", 3<<20)+`",`), 1)
+	if len(long) < 3<<20 {
+		t.Fatal("fixture line not padded")
+	}
+
+	var in bytes.Buffer
+	const copies = 5000
+	for range copies {
+		in.Write(slow)
+	}
+	in.Write(long)
+	in.Write(bytes.TrimSuffix(slow, []byte("\n"))) // last line without newline
+
+	var st Stats
+	n := 0
+	if err := ReadLog(&in, &st, func(Op) { n++ }); err != nil {
+		t.Fatal(err)
+	}
+	if n != copies+2 || st.Used != n || st.Records != n {
+		t.Fatalf("got %d ops, stats %+v; want %d", n, st, copies+2)
 	}
 }

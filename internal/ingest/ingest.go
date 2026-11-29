@@ -45,6 +45,17 @@ func (s *Stats) skip(reason string) {
 	s.Skipped[reason]++
 }
 
+func (s *Stats) merge(o Stats) {
+	s.Records += o.Records
+	s.Used += o.Used
+	for r, n := range o.Skipped {
+		if s.Skipped == nil {
+			s.Skipped = map[string]int{}
+		}
+		s.Skipped[r] += n
+	}
+}
+
 // splitNS splits "db.coll" and reports whether it is a user collection.
 func splitNS(ns string) (db, coll string, ok bool) {
 	db, coll, found := strings.Cut(ns, ".")
