@@ -100,7 +100,9 @@ Packages are created only when their first code lands.
 - ALWAYS propose a plan and wait for my explicit approval before writing code.
 - Work one milestone at a time; small, reviewable commits.
 - Write tests alongside code; run them before declaring anything done.
-- Never `git push` — I review every diff and push myself.
+- Branch + PR workflow: every change goes on a feature branch (`feat/...`, `fix/...`,
+  `docs/...`, `ci/...`), pushed to origin, merged via a pull request I review.
+  Never push to `main`, never merge a PR, never force-push a shared branch.
 - If a MongoDB behavior is uncertain (log field names, profiler fields, version
   differences), verify against MongoDB docs instead of assuming, and tell me.
 - Be direct; flag bad design choices, including mine.
