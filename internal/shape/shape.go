@@ -1,0 +1,292 @@
+// Package shape normalizes operations into query shapes: what fields a query
+// filters on (and how) and how it sorts, with the values removed. Shapes are
+// our own fingerprint; server hashes (queryHash, planCacheShapeHash) differ
+// across versions and say nothing about fields, so they are kept only as a
+// cross-reference.
+package shape
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/anand-codes-with-ai/mongo-advisor/internal/ingest"
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+// Class is how a filter uses a field, in the terms the ESR rule needs.
+type Class string
+
+const (
+	Eq    Class = "eq"
+	In    Class = "in"
+	Range Class = "range"
+	Other Class = "other" // $ne, $nin, $exists, $regex, ...: not used to pick index fields
+)
+
+// rank orders classes when one field has several predicates: the most
+// index-useful one wins.
+var rank = map[Class]int{Eq: 4, In: 3, Range: 2, Other: 1}
+
+type Pred struct {
+	Path  string
+	Class Class
+}
+
+type SortKey struct {
+	Path string
+	Dir  int // 1 or -1
+}
+
+// Shape is a normalized query plus the execution stats of every Op with it.
+type Shape struct {
+	Key         string
+	DB, Coll    string
+	Cmd         string    // "find" or "aggregate"
+	Preds       []Pred    // sorted by Path
+	Sort        []SortKey // in sort order
+	Unsupported string    // non-empty: why no index can be recommended
+	Stats
+}
+
+type Stats struct {
+	Count        int64 // executions; getMores are not counted here
+	GetMores     int64
+	KeysExamined int64 // including getMores
+	DocsExamined int64
+	NReturned    int64
+	Millis       int64
+	SortStages   int64 // executions with an in-memory sort
+	Collscans    int64 // executions with planSummary COLLSCAN
+	Plans        map[string]int64
+	QueryHashes  map[string]int64
+	First, Last  time.Time
+}
+
+// Normalize returns the shape of op, without stats.
+func Normalize(op ingest.Op) Shape {
+	s := Shape{DB: op.DB, Coll: op.Coll, Cmd: op.Cmd}
+	filter, sortD := op.Filter, op.Sort
+	if op.Cmd == "aggregate" {
+		var reason string
+		filter, sortD, reason = leadingMatchSort(op.Pipeline)
+		s.Unsupported = reason
+	}
+	if s.Unsupported == "" {
+		preds := map[string]Class{}
+		s.Unsupported = collect(filter, preds)
+		for p, c := range preds {
+			s.Preds = append(s.Preds, Pred{p, c})
+		}
+		sort.Slice(s.Preds, func(i, j int) bool { return s.Preds[i].Path < s.Preds[j].Path })
+	}
+	if s.Unsupported == "" {
+		s.Sort, s.Unsupported = sortKeys(sortD)
+	}
+	if s.Unsupported != "" {
+		s.Preds, s.Sort = nil, nil
+	}
+	s.Key = key(s)
+	return s
+}
+
+// Group normalizes ops and sums their stats per shape, sorted by Key.
+func Group(ops []ingest.Op) []Shape {
+	byKey := map[string]*Shape{}
+	for _, op := range ops {
+		n := Normalize(op)
+		s, ok := byKey[n.Key]
+		if !ok {
+			n.Plans = map[string]int64{}
+			n.QueryHashes = map[string]int64{}
+			s = &n
+			byKey[n.Key] = s
+		}
+		s.add(op)
+	}
+	out := make([]Shape, 0, len(byKey))
+	for _, s := range byKey {
+		out = append(out, *s)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out
+}
+
+func (s *Shape) add(op ingest.Op) {
+	s.KeysExamined += op.KeysExamined
+	s.DocsExamined += op.DocsExamined
+	s.NReturned += op.NReturned
+	s.Millis += op.Millis
+	if op.GetMore {
+		s.GetMores++
+	} else {
+		s.Count++
+		if op.HasSortStage {
+			s.SortStages++
+		}
+		if op.PlanSummary == "COLLSCAN" {
+			s.Collscans++
+		}
+		if op.PlanSummary != "" {
+			s.Plans[op.PlanSummary]++
+		}
+		if op.QueryHash != "" {
+			s.QueryHashes[op.QueryHash]++
+		}
+	}
+	if !op.Time.IsZero() {
+		if s.First.IsZero() || op.Time.Before(s.First) {
+			s.First = op.Time
+		}
+		if op.Time.After(s.Last) {
+			s.Last = op.Time
+		}
+	}
+}
+
+// leadingMatchSort merges the $match stages at the start of a pipeline and the
+// $sort right after them.
+func leadingMatchSort(pipeline bson.A) (filter, sortD bson.D, unsupported string) {
+	i := 0
+	for ; i < len(pipeline); i++ {
+		stage, ok := pipeline[i].(bson.D)
+		if !ok || len(stage) != 1 || stage[0].Key != "$match" {
+			break
+		}
+		m, ok := stage[0].Value.(bson.D)
+		if !ok {
+			return nil, nil, "malformed $match"
+		}
+		filter = append(filter, m...)
+	}
+	if i == 0 {
+		return nil, nil, "pipeline does not start with $match"
+	}
+	if i < len(pipeline) {
+		if stage, ok := pipeline[i].(bson.D); ok && len(stage) == 1 && stage[0].Key == "$sort" {
+			sortD, _ = stage[0].Value.(bson.D)
+		}
+	}
+	return filter, sortD, ""
+}
+
+// collect adds each field's predicate class to preds. A non-empty result is
+// the reason the filter is unsupported.
+func collect(filter bson.D, preds map[string]Class) string {
+	for _, e := range filter {
+		switch {
+		case e.Key == "$and":
+			clauses, ok := e.Value.(bson.A)
+			if !ok {
+				return "malformed $and"
+			}
+			for _, c := range clauses {
+				d, ok := c.(bson.D)
+				if !ok {
+					return "malformed $and"
+				}
+				if r := collect(d, preds); r != "" {
+					return r
+				}
+			}
+		case e.Key == "$comment":
+		case strings.HasPrefix(e.Key, "$"):
+			return e.Key // $or, $nor, $expr, $text, $where, ...
+		default:
+			c := classify(e.Value)
+			if old, ok := preds[e.Key]; !ok || rank[c] > rank[old] {
+				preds[e.Key] = c
+			}
+		}
+	}
+	return ""
+}
+
+// classify maps a field's filter value to a Class. A document whose first key
+// is an operator is an operator expression; anything else is an equality
+// match (scalar, array, embedded document or null).
+func classify(v any) Class {
+	switch v := v.(type) {
+	case bson.Regex:
+		return Other
+	case bson.D:
+		if len(v) == 0 || !strings.HasPrefix(v[0].Key, "$") {
+			return Eq
+		}
+		best := Other
+		for _, e := range v {
+			c := Other
+			switch e.Key {
+			case "$eq":
+				c = Eq
+			case "$in":
+				c = In
+			case "$gt", "$gte", "$lt", "$lte":
+				c = Range
+			}
+			if rank[c] > rank[best] {
+				best = c
+			}
+		}
+		return best
+	}
+	return Eq
+}
+
+func sortKeys(d bson.D) ([]SortKey, string) {
+	var keys []SortKey
+	for _, e := range d {
+		var dir int
+		switch v := e.Value.(type) {
+		case int:
+			dir = v
+		case int32:
+			dir = int(v)
+		case int64:
+			dir = int(v)
+		case float64:
+			dir = int(v)
+		}
+		switch {
+		case dir > 0:
+			dir = 1
+		case dir < 0:
+			dir = -1
+		default:
+			return nil, "sort on " + e.Key + " is not 1/-1"
+		}
+		keys = append(keys, SortKey{e.Key, dir})
+	}
+	return keys, ""
+}
+
+// key renders a shape as a stable, readable fingerprint, for example
+// "shop.orders find {status:eq,total:range} sort{createdAt:-1}".
+func key(s Shape) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s.%s %s ", s.DB, s.Coll, s.Cmd)
+	if s.Unsupported != "" {
+		fmt.Fprintf(&b, "unsupported(%s)", s.Unsupported)
+		return b.String()
+	}
+	b.WriteByte('{')
+	for i, p := range s.Preds {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "%s:%s", p.Path, p.Class)
+	}
+	b.WriteByte('}')
+	if len(s.Sort) > 0 {
+		b.WriteString(" sort{")
+		for i, k := range s.Sort {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, "%s:%d", k.Path, k.Dir)
+		}
+		b.WriteByte('}')
+	}
+	return b.String()
+}
