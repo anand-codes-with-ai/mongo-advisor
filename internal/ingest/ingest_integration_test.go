@@ -86,3 +86,34 @@ func TestLogAndProfileAgree(t *testing.T) {
 		}
 	}
 }
+
+func TestListIndexes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	client, err := mongo.Connect(options.Client().ApplyURI(env("MONGO_URI", "mongodb://localhost:27017/?directConnection=true")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = client.Disconnect(context.Background()) }()
+	if err := workload.Seed(ctx, client); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := ingest.ListIndexes(ctx, client, workload.DB, "users")
+	if err != nil {
+		t.Fatal(err)
+	}
+	byKeys := map[string]ingest.Index{}
+	for _, ix := range got {
+		byKeys[ingest.KeysString(ix.Keys)] = ix
+	}
+	for _, k := range []string{"{ _id: 1 }", "{ email: 1 }", "{ email: 1, createdAt: 1 }",
+		"{ username: 1 }", "{ username: 1, createdAt: 1 }", "{ legacyCode: 1 }"} {
+		if _, ok := byKeys[k]; !ok {
+			t.Errorf("missing index %s in %v", k, got)
+		}
+	}
+	if !byKeys["{ username: 1 }"].Unique || byKeys["{ email: 1 }"].Unique {
+		t.Errorf("unique flags wrong: %+v", got)
+	}
+}
