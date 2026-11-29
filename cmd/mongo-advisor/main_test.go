@@ -14,10 +14,14 @@ func TestRunExitCodes(t *testing.T) {
 		{[]string{"version"}, 0},
 		{[]string{"bogus"}, 2},
 		{[]string{"scan"}, 2},
-		{[]string{"scan", "--uri", "mongodb://x", "--log", "f"}, 2},
+		{[]string{"scan", "--uri", "mongodb://x", "--log", "/nonexistent"}, 1}, // valid: uri lists indexes
+		{[]string{"scan", "--log", "f", "--db", "x"}, 2},
+		{[]string{"scan", "--uri", "mongodb://x", "--log", "f", "--db", "x"}, 2},
+		{[]string{"scan", "--log", "f", "--min-waste", "-1"}, 2},
 		{[]string{"scan", "--log", "f", "--format", "xml"}, 2},
 		{[]string{"scan", "--log", "f", "extra"}, 2},
-		{[]string{"scan", "--log", "f"}, 1}, // valid flags, not implemented yet
+		{[]string{"scan", "--log", "/nonexistent"}, 1},
+		{[]string{"scan", "--log", "../../testdata/logv2/mongod-8.2.log"}, 0},
 	}
 	for _, tt := range tests {
 		if got := run(tt.args, io.Discard, io.Discard); got != tt.want {

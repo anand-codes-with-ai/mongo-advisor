@@ -28,8 +28,10 @@ var DefaultOptions = Options{MinWaste: 100}
 type Recommendation struct {
 	DB, Coll   string
 	Keys       []ingest.IndexKey
-	Impact     int64    // wasted reads of the shapes it serves
-	Executions int64    // executions of those shapes
+	Impact     int64 // wasted reads of the shapes it serves
+	Executions int64 // executions of those shapes
+	Examined   int64 // max(keysExamined, docsExamined) of those shapes
+	Returned   int64
 	Shapes     []string // shape keys it serves
 	Reasons    []string // COLLSCAN, in-memory sort, examined/returned ratio
 	Plans      []string // current plans of those shapes
@@ -101,6 +103,9 @@ func Analyze(shapes []shape.Shape, existing map[string][]ingest.Index, opts Opti
 
 	for _, r := range byKey {
 		r.Reasons = dedupe(r.Reasons)
+		if len(r.Reasons) > 1 {
+			r.Reasons = slices.DeleteFunc(r.Reasons, func(s string) bool { return s == fallbackReason })
+		}
 		r.Plans = dedupe(r.Plans)
 		r.Notes = dedupe(r.Notes)
 		res.Recommendations = append(res.Recommendations, *r)
@@ -118,6 +123,8 @@ func Analyze(shapes []shape.Shape, existing map[string][]ingest.Index, opts Opti
 func (r *Recommendation) add(s shape.Shape, waste int64) {
 	r.Impact += waste
 	r.Executions += s.Count
+	r.Examined += max(s.KeysExamined, s.DocsExamined)
+	r.Returned += s.NReturned
 	r.Shapes = append(r.Shapes, s.Key)
 	r.Reasons = append(r.Reasons, reasons(s)...)
 	for p := range s.Plans {
@@ -159,6 +166,8 @@ func merge(byKey map[string]*Recommendation, segs map[string][]segments) {
 		rb := byKey[best]
 		rb.Impact += rx.Impact
 		rb.Executions += rx.Executions
+		rb.Examined += rx.Examined
+		rb.Returned += rx.Returned
 		rb.Shapes = append(rb.Shapes, rx.Shapes...)
 		rb.Reasons = append(rb.Reasons, rx.Reasons...)
 		rb.Plans = append(rb.Plans, rx.Plans...)
@@ -185,14 +194,19 @@ func reasons(s shape.Shape) []string {
 	if s.SortStages > 0 {
 		out = append(out, "in-memory sort")
 	}
-	if ret := max(s.NReturned, 1); max(s.KeysExamined, s.DocsExamined)/ret >= 10 {
-		out = append(out, fmt.Sprintf("%d examined per returned", max(s.KeysExamined, s.DocsExamined)/ret))
+	if max(s.KeysExamined, s.DocsExamined) >= 10*max(s.NReturned, 1) {
+		out = append(out, ratioReason)
 	}
 	if len(out) == 0 {
-		out = append(out, "examined more than returned")
+		out = append(out, fallbackReason)
 	}
 	return out
 }
+
+const (
+	ratioReason    = "examined 10x+ returned"
+	fallbackReason = "examined more than returned"
+)
 
 func dedupe(s []string) []string {
 	slices.Sort(s)

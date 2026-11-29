@@ -3,18 +3,19 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
-	"sort"
 	"strings"
-	"text/tabwriter"
 	"time"
 
+	"github.com/anand-codes-with-ai/mongo-advisor/internal/analyze"
 	"github.com/anand-codes-with-ai/mongo-advisor/internal/ingest"
+	"github.com/anand-codes-with-ai/mongo-advisor/internal/report"
 	"github.com/anand-codes-with-ai/mongo-advisor/internal/shape"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -24,8 +25,10 @@ import (
 var version = "dev"
 
 const usage = `Usage:
-  mongo-advisor scan --uri URI [--db NAME]... [--format markdown|json] [--out FILE]
-  mongo-advisor scan --log FILE [--log FILE]... [--format markdown|json] [--out FILE]
+  mongo-advisor scan --uri URI [--db NAME]... [flags]
+  mongo-advisor scan --log FILE [--log FILE]... [--uri URI] [flags]
+
+Flags: --min-waste N, --format markdown|json, --out FILE. See scan -h.
   mongo-advisor version
 `
 
@@ -64,9 +67,10 @@ func scan(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var logs, dbs list
-	uri := fs.String("uri", "", "MongoDB connection URI (reads system.profile)")
-	fs.Var(&logs, "log", "mongod logv2 file to analyze offline, .gz ok (repeatable)")
-	fs.Var(&dbs, "db", "with --uri: database to read (repeatable; default: all with profiling on)")
+	uri := fs.String("uri", "", "MongoDB connection URI: reads system.profile, or with --log only lists indexes")
+	fs.Var(&logs, "log", "mongod logv2 file to analyze, .gz ok (repeatable)")
+	fs.Var(&dbs, "db", "database whose system.profile to read (repeatable; default: all with profiling on)")
+	minWaste := fs.Int64("min-waste", analyze.DefaultOptions.MinWaste, "recommend for shapes averaging at least this many wasted reads per execution")
 	format := fs.String("format", "markdown", "output format: markdown or json")
 	out := fs.String("out", "", "write report to FILE instead of stdout")
 	if err := fs.Parse(args); err != nil {
@@ -75,120 +79,116 @@ func scan(args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
-	if fs.NArg() > 0 {
+	switch {
+	case fs.NArg() > 0:
 		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
 		return 2
-	}
-	if (*uri == "") == (len(logs) == 0) {
-		fmt.Fprintln(stderr, "exactly one of --uri or --log is required")
+	case *uri == "" && len(logs) == 0:
+		fmt.Fprintln(stderr, "--uri or --log is required")
 		return 2
-	}
-	if len(dbs) > 0 && *uri == "" {
-		fmt.Fprintln(stderr, "--db requires --uri")
+	case len(dbs) > 0 && (*uri == "" || len(logs) > 0):
+		fmt.Fprintln(stderr, "--db only applies when reading system.profile (--uri without --log)")
 		return 2
-	}
-	if *format != "markdown" && *format != "json" {
+	case *minWaste < 0:
+		fmt.Fprintln(stderr, "--min-waste must be >= 0")
+		return 2
+	case *format != "markdown" && *format != "json":
 		fmt.Fprintf(stderr, "invalid --format %q: want markdown or json\n", *format)
 		return 2
-	}
-	if *format == "json" {
+	case *format == "json":
 		fmt.Fprintln(stderr, "--format json: not implemented yet")
 		return 1
 	}
 
-	var (
-		g        shape.Grouper
-		st       ingest.Stats
-		statuses []ingest.ProfileStatus
-		err      error
-	)
-	ctx := context.Background()
-	if *uri != "" {
-		statuses, err = readProfile(ctx, *uri, dbs, &st, g.Add)
+	in, err := collect(*uri, logs, dbs, analyze.Options{MinWaste: *minWaste})
+	if err != nil {
+		fmt.Fprintln(stderr, "scan:", err)
+		return 1
+	}
+	var buf bytes.Buffer
+	if err := report.Markdown(&buf, in); err != nil {
+		fmt.Fprintln(stderr, "scan:", err)
+		return 1
+	}
+	if *out == "" {
+		_, err = stdout.Write(buf.Bytes())
 	} else {
-		err = readLogs(logs, &st, g.Add)
+		err = os.WriteFile(*out, buf.Bytes(), 0o644)
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, "scan:", err)
 		return 1
 	}
-
-	w := stdout
-	if *out != "" {
-		f, err := os.Create(*out)
-		if err != nil {
-			fmt.Fprintln(stderr, "scan:", err)
-			return 1
-		}
-		defer func() { _ = f.Close() }()
-		w = f
-	}
-	writeShapes(w, g.Shapes(), st, statuses)
 	return 0
 }
 
-func readLogs(paths []string, st *ingest.Stats, emit func(ingest.Op)) error {
-	for _, p := range paths {
-		f, err := ingest.OpenLog(p)
+// collect reads the workload, existing indexes and runs the analysis. With
+// logs, uri (if set) is only used to list indexes.
+func collect(uri string, logs, dbs []string, opts analyze.Options) (report.Input, error) {
+	ctx := context.Background()
+	in := report.Input{Options: opts}
+	var g shape.Grouper
+
+	var client *mongo.Client
+	if uri != "" {
+		var err error
+		client, err = mongo.Connect(options.Client().ApplyURI(uri).SetServerSelectionTimeout(10 * time.Second))
 		if err != nil {
-			return err
+			return in, err
 		}
-		err = ingest.ReadLog(f, st, emit)
-		_ = f.Close()
+		defer func() { _ = client.Disconnect(context.Background()) }()
+	}
+
+	if len(logs) > 0 {
+		for _, p := range logs {
+			if err := readLog(p, &in.Stats, g.Add); err != nil {
+				return in, err
+			}
+			in.Sources = append(in.Sources, "log `"+p+"`")
+		}
+	} else {
+		// No overall timeout: a large system.profile may take a while.
+		var err error
+		in.Profiles, err = ingest.ReadProfile(ctx, client, dbs, &in.Stats, g.Add)
 		if err != nil {
-			return fmt.Errorf("%s: %w", p, err)
+			return in, err
 		}
+		in.Sources = append(in.Sources, "system.profile on the connected node")
+	}
+	in.Shapes = g.Shapes()
+
+	inferred := analyze.InferIndexes(in.Shapes)
+	existing := inferred
+	in.IndexSource = "inferred from query plans in the log (only indexes some query used); pass --uri to list them"
+	if client != nil {
+		existing = map[string][]ingest.Index{}
+		failed := 0
+		for ns := range inferred { // one entry per collection seen
+			db, coll, _ := strings.Cut(ns, ".")
+			ixs, err := ingest.ListIndexes(ctx, client, db, coll)
+			if err != nil {
+				failed++
+				ixs = inferred[ns]
+			}
+			existing[ns] = ixs
+		}
+		in.IndexSource = "listIndexes on the connected node"
+		if failed > 0 {
+			in.IndexSource += fmt.Sprintf(" (failed for %d collections; inferred from query plans for those)", failed)
+		}
+	}
+	in.Result = analyze.Analyze(in.Shapes, existing, opts)
+	return in, nil
+}
+
+func readLog(path string, st *ingest.Stats, emit func(ingest.Op)) error {
+	f, err := ingest.OpenLog(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	if err := ingest.ReadLog(f, st, emit); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
 	}
 	return nil
-}
-
-// readProfile has no overall timeout: a large system.profile may take a while.
-func readProfile(ctx context.Context, uri string, dbs []string, st *ingest.Stats, emit func(ingest.Op)) ([]ingest.ProfileStatus, error) {
-	client, err := mongo.Connect(options.Client().ApplyURI(uri).SetServerSelectionTimeout(10 * time.Second))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = client.Disconnect(context.Background()) }()
-	return ingest.ReadProfile(ctx, client, dbs, st, emit)
-}
-
-// writeShapes is a temporary plain-text listing; the Milestone 3 report
-// replaces it.
-func writeShapes(w io.Writer, shapes []shape.Shape, st ingest.Stats, statuses []ingest.ProfileStatus) {
-	sort.SliceStable(shapes, func(i, j int) bool { return shapes[i].DocsExamined > shapes[j].DocsExamined })
-	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "DOCS EXAMINED\tRETURNED\tCOUNT\tGETMORES\tCOLLSCAN\tSORT\tPLAN\tSHAPE")
-	for _, s := range shapes {
-		fmt.Fprintf(tw, "%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s\n",
-			s.DocsExamined, s.NReturned, s.Count, s.GetMores, s.Collscans, s.SortStages, topPlan(s.Plans), s.Key)
-	}
-	_ = tw.Flush()
-
-	fmt.Fprintf(w, "\n%d shapes from %d operations (%d records read).\n", len(shapes), st.Used, st.Records)
-	reasons := make([]string, 0, len(st.Skipped))
-	for r := range st.Skipped {
-		reasons = append(reasons, r)
-	}
-	sort.Strings(reasons)
-	for _, r := range reasons {
-		fmt.Fprintf(w, "  skipped %d: %s\n", st.Skipped[r], r)
-	}
-	for _, p := range statuses {
-		fmt.Fprintf(w, "Profiler %s: level %d, slowms %d, sampleRate %g, %d entries, %s .. %s\n",
-			p.DB, p.Level, p.SlowMS, p.SampleRate, p.Entries,
-			p.First.UTC().Format(time.RFC3339), p.Last.UTC().Format(time.RFC3339))
-	}
-	if len(statuses) > 0 {
-		fmt.Fprintln(w, "Note: system.profile is per node; only the connected node was read.")
-	}
-}
-
-func topPlan(plans map[string]int64) string {
-	best, n := "-", int64(0)
-	for p, c := range plans {
-		if c > n || (c == n && p < best) {
-			best, n = p, c
-		}
-	}
-	return best
 }

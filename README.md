@@ -20,11 +20,13 @@ go test -tags integration -p 1 -count=1 ./...
 docker compose -f deploy/docker-compose.yml down -v
 ```
 
-Try it (output is a temporary shape listing until the Milestone 3 report):
+Try it (prints a markdown report):
 
 ```sh
 go run ./cmd/mongo-advisor scan --log deploy/logs/mongod.log
 go run ./cmd/mongo-advisor scan --uri 'mongodb://localhost:27017/?directConnection=true'
+# log analysis, with real index metadata from a connection:
+go run ./cmd/mongo-advisor scan --log deploy/logs/mongod.log --uri 'mongodb://localhost:27017/?directConnection=true'
 ```
 
 `MONGO_VERSION` selects the image (default `8.0`; CI tests 6.0, 7.0, 8.0).

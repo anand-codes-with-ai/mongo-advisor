@@ -184,6 +184,23 @@ func Run(ctx context.Context, client *mongo.Client) error {
 	return nil
 }
 
+// ResetProfile empties DB's system.profile and turns profiling back on, so a
+// second Run (for example after applying indexes) is measured on its own.
+func ResetProfile(ctx context.Context, client *mongo.Client) error {
+	db := client.Database(DB)
+	if err := profile(ctx, db, 0); err != nil {
+		return err
+	}
+	if err := db.Collection("system.profile").Drop(ctx); err != nil {
+		return fmt.Errorf("drop system.profile: %w", err)
+	}
+	if err := db.CreateCollection(ctx, "system.profile",
+		options.CreateCollection().SetCapped(true).SetSizeInBytes(profileSize)); err != nil {
+		return fmt.Errorf("create system.profile: %w", err)
+	}
+	return profile(ctx, db, 1)
+}
+
 func profile(ctx context.Context, db *mongo.Database, level int) error {
 	cmd := bson.D{{Key: "profile", Value: level}}
 	if level > 0 {
