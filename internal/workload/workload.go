@@ -226,7 +226,7 @@ func find(ctx context.Context, coll *mongo.Collection, comment string, filter, s
 }
 
 func drain(ctx context.Context, cur *mongo.Cursor) error {
-	defer cur.Close(ctx)
+	defer func() { _ = cur.Close(ctx) }()
 	for cur.Next(ctx) {
 	}
 	return cur.Err()
