@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -62,24 +64,87 @@ func OpenLog(path string) (io.ReadCloser, error) {
 	}{zr, f}, nil
 }
 
-// ReadLog parses logv2 (JSON, MongoDB 4.4+) lines and returns the slow find and
-// aggregate operations on user collections. Other lines are ignored; slow
+// ReadLog parses logv2 (JSON, MongoDB 4.4+) lines and calls emit for each slow
+// find or aggregate on a user collection. Other lines are ignored; slow
 // queries that cannot be used are counted in st.Skipped.
-func ReadLog(r io.Reader, st *Stats) ([]Op, error) {
+//
+// It streams, so memory does not grow with the log size, and decodes lines on
+// all CPUs (decoding is the bottleneck). emit is only called from the calling
+// goroutine, in no particular order.
+func ReadLog(r io.Reader, st *Stats, emit func(Op)) error {
+	workers := runtime.GOMAXPROCS(0)
+	batches := make(chan [][]byte, workers)
+	results := make(chan []Op, workers)
+	stats := make([]Stats, workers)
+
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(ws *Stats) {
+			defer wg.Done()
+			for batch := range batches {
+				ops := make([]Op, 0, len(batch))
+				for _, line := range batch {
+					if op, ok := parseSlowQuery(line, ws); ok {
+						ops = append(ops, op)
+					}
+				}
+				results <- ops
+			}
+		}(&stats[i])
+	}
+	readErr := make(chan error, 1)
+	go func() {
+		readErr <- readSlowLines(r, batches)
+		close(batches)
+		wg.Wait()
+		close(results)
+	}()
+
+	for ops := range results {
+		for _, op := range ops {
+			emit(op)
+		}
+	}
+	for i := range stats {
+		st.merge(stats[i])
+	}
+	return <-readErr
+}
+
+// readSlowLines sends copies of the lines that may be slow queries, in
+// batches of about 1MB.
+func readSlowLines(r io.Reader, out chan<- [][]byte) error {
+	const batchBytes = 1 << 20
 	br := bufio.NewReaderSize(r, 1<<20)
-	var ops []Op
+	var batch [][]byte
+	size := 0
 	for {
-		line, err := br.ReadBytes('\n') // no line-length limit
-		if len(line) > 0 && bytes.Contains(line, slowQueryMarker) {
-			if op, ok := parseSlowQuery(line, st); ok {
-				ops = append(ops, op)
+		line, err := br.ReadSlice('\n')
+		var long []byte
+		for errors.Is(err, bufio.ErrBufferFull) { // line longer than the buffer
+			long = append(long, line...)
+			line, err = br.ReadSlice('\n')
+		}
+		if long != nil {
+			line = append(long, line...)
+		}
+		if bytes.Contains(line, slowQueryMarker) {
+			batch = append(batch, append([]byte(nil), line...)) // ReadSlice reuses its buffer
+			size += len(line)
+			if size >= batchBytes {
+				out <- batch
+				batch, size = nil, 0
 			}
 		}
-		if errors.Is(err, io.EOF) {
-			return ops, nil
-		}
 		if err != nil {
-			return ops, err
+			if len(batch) > 0 {
+				out <- batch
+			}
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
 		}
 	}
 }

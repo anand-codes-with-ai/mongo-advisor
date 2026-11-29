@@ -49,7 +49,8 @@ jobs:
       - run: docker compose -f deploy/docker-compose.yml up -d --wait
       # mongod creates the log 0600; it only appends, so one chmod is enough.
       - run: sudo chmod -R a+r deploy/logs
-      - run: go test -tags integration -count=1 ./internal/workload/
+      # -p 1: integration tests share the advisor_test database.
+      - run: go test -tags integration -p 1 -count=1 ./...
         env:
           MONGO_LOG: ${{ github.workspace }}/deploy/logs/mongod.log
       - if: failure()

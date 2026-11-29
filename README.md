@@ -16,8 +16,15 @@ go test ./...                                         # unit tests
 
 docker compose -f deploy/docker-compose.yml up -d --wait   # single-node replica set
 go run ./deploy/seed                                  # load data, run bad workload
-go test -tags integration -count=1 ./internal/workload/
+go test -tags integration -p 1 -count=1 ./...
 docker compose -f deploy/docker-compose.yml down -v
+```
+
+Try it (output is a temporary shape listing until the Milestone 3 report):
+
+```sh
+go run ./cmd/mongo-advisor scan --log deploy/logs/mongod.log
+go run ./cmd/mongo-advisor scan --uri 'mongodb://localhost:27017/?directConnection=true'
 ```
 
 `MONGO_VERSION` selects the image (default `8.0`; CI tests 6.0, 7.0, 8.0).

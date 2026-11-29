@@ -91,26 +91,45 @@ func Normalize(op ingest.Op) Shape {
 	return s
 }
 
-// Group normalizes ops and sums their stats per shape, sorted by Key.
-func Group(ops []ingest.Op) []Shape {
-	byKey := map[string]*Shape{}
-	for _, op := range ops {
-		n := Normalize(op)
-		s, ok := byKey[n.Key]
-		if !ok {
-			n.Plans = map[string]int64{}
-			n.QueryHashes = map[string]int64{}
-			s = &n
-			byKey[n.Key] = s
-		}
-		s.add(op)
+// Grouper accumulates ops into shapes as they stream in. Memory grows with
+// the number of distinct shapes, not the number of ops.
+type Grouper struct {
+	byKey map[string]*Shape
+}
+
+// Add normalizes op and adds its stats to its shape.
+func (g *Grouper) Add(op ingest.Op) {
+	if g.byKey == nil {
+		g.byKey = map[string]*Shape{}
 	}
-	out := make([]Shape, 0, len(byKey))
-	for _, s := range byKey {
+	n := Normalize(op)
+	s, ok := g.byKey[n.Key]
+	if !ok {
+		n.Plans = map[string]int64{}
+		n.QueryHashes = map[string]int64{}
+		s = &n
+		g.byKey[n.Key] = s
+	}
+	s.add(op)
+}
+
+// Shapes returns the accumulated shapes sorted by Key.
+func (g *Grouper) Shapes() []Shape {
+	out := make([]Shape, 0, len(g.byKey))
+	for _, s := range g.byKey {
 		out = append(out, *s)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
 	return out
+}
+
+// Group is Grouper over a slice.
+func Group(ops []ingest.Op) []Shape {
+	var g Grouper
+	for _, op := range ops {
+		g.Add(op)
+	}
+	return g.Shapes()
 }
 
 func (s *Shape) add(op ingest.Op) {

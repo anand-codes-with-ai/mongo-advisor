@@ -1,0 +1,10 @@
+# system.profile fixtures
+
+Real `system.profile` documents, one per line (mongosh `EJSON.stringify`),
+one file per MongoDB version. Same capture setup as `../logv2`, keeping the
+first document per scenario plus every `G_getmore` entry. Extra cases:
+
+- `T_truncated`: `$in` with 12000 values, so the profiler replaces the command
+  with `{$truncated: ..., comment: ...}` (over 50KB)
+- `F_failed`: an invalid operator, so the entry has `errCode`
+- one `insert`

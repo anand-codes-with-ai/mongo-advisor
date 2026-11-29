@@ -1,6 +1,8 @@
 package shape
 
 import (
+	"bytes"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -90,7 +92,8 @@ func TestGroupStats(t *testing.T) {
 	}
 }
 
-// TestGroupFixtures checks real logs from every version yield the same shapes.
+// TestGroupFixtures checks that real logs and profiler output from every
+// version yield the same shapes.
 func TestGroupFixtures(t *testing.T) {
 	want := []string{
 		"advisor_test.orders aggregate {region:eq,status:eq} sort{total:-1}",
@@ -104,26 +107,53 @@ func TestGroupFixtures(t *testing.T) {
 		"advisor_test.users find {email:eq}",
 	}
 	for _, v := range []string{"6.0", "7.0", "8.2"} {
-		f, err := ingest.OpenLog(filepath.Join("..", "..", "testdata", "logv2", "mongod-"+v+".log"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var st ingest.Stats
-		ops, err := ingest.ReadLog(f, &st)
-		_ = f.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
-		shapes := Group(ops)
-		var keys []string
-		for _, s := range shapes {
-			keys = append(keys, s.Key)
-			if s.Key == "advisor_test.orders find {createdAt:range,region:eq}" && (s.Count != 1 || s.GetMores != 2) {
-				t.Errorf("%s getMore grouping: count %d getMores %d", v, s.Count, s.GetMores)
+		for source, ops := range map[string][]ingest.Op{"log": logOps(t, v), "profile": profileOps(t, v)} {
+			var keys []string
+			for _, s := range Group(ops) {
+				keys = append(keys, s.Key)
+				if s.Key == "advisor_test.orders find {createdAt:range,region:eq}" && (s.Count != 1 || s.GetMores != 2) {
+					t.Errorf("%s %s getMore grouping: count %d getMores %d", v, source, s.Count, s.GetMores)
+				}
+			}
+			if !slices.Equal(keys, want) {
+				t.Errorf("%s %s shapes:\n got %q\nwant %q", v, source, keys, want)
 			}
 		}
-		if !slices.Equal(keys, want) {
-			t.Errorf("%s shapes:\n got %q\nwant %q", v, keys, want)
+	}
+}
+
+func logOps(t *testing.T, version string) []ingest.Op {
+	t.Helper()
+	f, err := ingest.OpenLog(filepath.Join("..", "..", "testdata", "logv2", "mongod-"+version+".log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	var st ingest.Stats
+	var ops []ingest.Op
+	err = ingest.ReadLog(f, &st, func(op ingest.Op) { ops = append(ops, op) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ops
+}
+
+func profileOps(t *testing.T, version string) []ingest.Op {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "..", "testdata", "profile", "profile-"+version+".jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st ingest.Stats
+	var ops []ingest.Op
+	for _, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
+		var raw bson.Raw
+		if err := bson.UnmarshalExtJSON(line, false, &raw); err != nil {
+			t.Fatal(err)
+		}
+		if op, ok := ingest.DecodeProfile(raw, &st); ok {
+			ops = append(ops, op)
 		}
 	}
+	return ops
 }
