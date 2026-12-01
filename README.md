@@ -216,6 +216,12 @@ The members are `localhost:27017` (primary), `localhost:27117` and
 includes some Docker Desktop VMs: use `MONGO_VERSION=8.2` locally if you hit it.
 Golden reports are refreshed with `go test ./internal/report -update`.
 
+Releases: pushing a `vX.Y.Z` tag runs the tests and GoReleaser, which builds
+static binaries for linux/darwin/windows × amd64/arm64 and creates a **draft**
+GitHub release with the archives and `checksums.txt`. Review it, then publish.
+Every pull request also runs a snapshot build to keep the release config
+working.
+
 ## License
 
 Apache-2.0

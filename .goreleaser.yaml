@@ -1,0 +1,36 @@
+# GoReleaser v2. Release: push a v* tag (see .github/workflows/release.yml).
+# Local check: goreleaser release --snapshot --clean
+version: 2
+
+project_name: mongo-advisor
+
+builds:
+  - main: ./cmd/mongo-advisor
+    binary: mongo-advisor
+    env:
+      - CGO_ENABLED=0 # static binary, runs on air-gapped hosts
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags:
+      - -s -w -X main.version={{.Version}} -X main.commit={{.Commit}} -X main.date={{.CommitDate}}
+    mod_timestamp: "{{ .CommitTimestamp }}" # reproducible builds
+
+archives:
+  - formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files: [LICENSE, README.md]
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  use: github
+  sort: asc
+  filters:
+    exclude: ["^Merge pull request"]
+
+release:
+  draft: true # review the notes and assets, then publish by hand
