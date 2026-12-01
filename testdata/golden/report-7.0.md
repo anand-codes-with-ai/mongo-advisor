@@ -74,3 +74,7 @@ v0.1 does not build indexes for these query forms.
 | `advisor_test.orders find unsupported($or)` | 1 | 15 |
 
 2 other shapes read under 100 wasted documents per execution with no in-memory sort.
+
+## Existing index review
+
+Skipped: needs --uri (listIndexes and $indexStats on every member).

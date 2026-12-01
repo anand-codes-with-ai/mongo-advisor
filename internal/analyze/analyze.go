@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/anand-codes-with-ai/mongo-advisor/internal/ingest"
 	"github.com/anand-codes-with-ai/mongo-advisor/internal/shape"
@@ -19,10 +20,13 @@ type Options struct {
 	// MinWaste is the average wasted reads per execution at or above which a
 	// shape is worth indexing. Shapes with an in-memory sort always qualify.
 	MinWaste int64
+	// MinWindow is the shortest $indexStats observation window (on every
+	// member) before an index with no use may be called unused.
+	MinWindow time.Duration
 }
 
 // DefaultOptions are the CLI defaults.
-var DefaultOptions = Options{MinWaste: 100}
+var DefaultOptions = Options{MinWaste: 100, MinWindow: 7 * 24 * time.Hour}
 
 // Recommendation is one index to create.
 type Recommendation struct {

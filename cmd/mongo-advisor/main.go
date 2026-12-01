@@ -71,6 +71,7 @@ func scan(args []string, stdout, stderr io.Writer) int {
 	fs.Var(&logs, "log", "mongod logv2 file to analyze, .gz ok (repeatable)")
 	fs.Var(&dbs, "db", "database whose system.profile to read (repeatable; default: all with profiling on)")
 	minWaste := fs.Int64("min-waste", analyze.DefaultOptions.MinWaste, "recommend for shapes averaging at least this many wasted reads per execution")
+	minWindow := fs.Duration("min-window", analyze.DefaultOptions.MinWindow, "with --uri: index usage observed for less than this on any member is 'not enough data', not unused")
 	format := fs.String("format", "markdown", "output format: markdown or json")
 	out := fs.String("out", "", "write report to FILE instead of stdout")
 	if err := fs.Parse(args); err != nil {
@@ -89,8 +90,8 @@ func scan(args []string, stdout, stderr io.Writer) int {
 	case len(dbs) > 0 && (*uri == "" || len(logs) > 0):
 		fmt.Fprintln(stderr, "--db only applies when reading system.profile (--uri without --log)")
 		return 2
-	case *minWaste < 0:
-		fmt.Fprintln(stderr, "--min-waste must be >= 0")
+	case *minWaste < 0 || *minWindow < 0:
+		fmt.Fprintln(stderr, "--min-waste and --min-window must be >= 0")
 		return 2
 	case *format != "markdown" && *format != "json":
 		fmt.Fprintf(stderr, "invalid --format %q: want markdown or json\n", *format)
@@ -100,7 +101,7 @@ func scan(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	in, err := collect(*uri, logs, dbs, analyze.Options{MinWaste: *minWaste})
+	in, err := collect(*uri, logs, dbs, analyze.Options{MinWaste: *minWaste, MinWindow: *minWindow})
 	if err != nil {
 		fmt.Fprintln(stderr, "scan:", err)
 		return 1
@@ -178,6 +179,22 @@ func collect(uri string, logs, dbs []string, opts analyze.Options) (report.Input
 		}
 	}
 	in.Result = analyze.Analyze(in.Shapes, existing, opts)
+
+	if client == nil {
+		in.IndexReviewNote = "needs --uri (listIndexes and $indexStats on every member)."
+		return in, nil
+	}
+	reviewDBs := dbs // with --log, review every user database
+	stats, err := ingest.ReadIndexStats(ctx, uri, client, reviewDBs)
+	switch {
+	case errors.Is(err, ingest.ErrSharded):
+		return in, err
+	case err != nil:
+		in.IndexReviewNote = "could not read index usage: " + err.Error()
+	default:
+		f := analyze.ReviewIndexes(stats, in.Result.Recommendations, time.Now(), opts)
+		in.Indexes = &f
+	}
 	return in, nil
 }
 
