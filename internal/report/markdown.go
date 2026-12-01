@@ -24,6 +24,11 @@ type Input struct {
 	Shapes      []shape.Shape
 	Result      analyze.Result
 	Options     analyze.Options
+
+	// Indexes is the existing-index review; nil when it was not run, with
+	// IndexReviewNote saying why.
+	Indexes         *analyze.IndexFindings
+	IndexReviewNote string
 }
 
 // Markdown writes the report.
@@ -97,8 +102,10 @@ func Markdown(w io.Writer, in Input) error {
 		b.WriteString("\n")
 	}
 
-	fmt.Fprintf(b, "%d other shapes read under %d wasted documents per execution with no in-memory sort.\n",
+	fmt.Fprintf(b, "%d other shapes read under %d wasted documents per execution with no in-memory sort.\n\n",
 		r.Efficient, in.Options.MinWaste)
+
+	writeIndexReview(b, in)
 
 	_, err := io.WriteString(w, b.String())
 	return err
@@ -166,4 +173,130 @@ func code(items []string) string {
 		out[i] = "`" + s + "`"
 	}
 	return strings.Join(out, ", ")
+}
+
+func writeIndexReview(b *strings.Builder, in Input) {
+	b.WriteString("## Existing index review\n\n")
+	f := in.Indexes
+	if f == nil {
+		fmt.Fprintf(b, "Skipped: %s\n", in.IndexReviewNote)
+		return
+	}
+	b.WriteString("Members read for `$indexStats`:\n\n")
+	for _, m := range f.Members {
+		host := m.Host
+		if host == "" {
+			host = "(standalone)"
+		}
+		if m.Err != "" {
+			fmt.Fprintf(b, "- `%s` %s: **not read**: %s\n", host, m.State, m.Err)
+		} else {
+			fmt.Fprintf(b, "- `%s` %s\n", host, m.State)
+		}
+	}
+	b.WriteString("\n")
+	if !f.Complete {
+		b.WriteString("**Unused-index detection is incomplete**: not every member could be read, and\n" +
+			"an index unused on one node may serve reads on another. No index is reported\n" +
+			"as unused.\n\n")
+	}
+
+	fmt.Fprintf(b, "### Redundant indexes (%d)\n\n", len(f.Redundant))
+	if len(f.Redundant) > 0 {
+		b.WriteString("Each is a prefix of a longer index, which can serve the same queries.\n\n")
+		b.WriteString("| Collection | Index | Covered by |\n|---|---|---|\n")
+		for _, r := range f.Redundant {
+			cover := fmt.Sprintf("`%s` `%s`", r.CoveredBy.Name, ingest.KeysString(r.CoveredBy.Keys))
+			if r.ByRecommendation > 0 {
+				cover = fmt.Sprintf("recommendation #%d `%s`, once created", r.ByRecommendation, ingest.KeysString(r.CoveredBy.Keys))
+			}
+			fmt.Fprintf(b, "| `%s.%s` | %s | %s |\n", r.DB, r.Coll, ixName(r.Index), cover)
+		}
+		b.WriteString("\n")
+	}
+
+	fmt.Fprintf(b, "### Unused indexes (%d)\n\n", len(f.Unused))
+	if len(f.Unused) > 0 {
+		fmt.Fprintf(b, "No operations on any member for at least %s.\n\n", analyze.FormatWindow(f.MinWindow))
+		writeIdle(b, f.Unused)
+	}
+	if len(f.NotEnoughData) > 0 {
+		fmt.Fprintf(b, "### Not enough data yet (%d)\n\n", len(f.NotEnoughData))
+		fmt.Fprintf(b, "No operations seen, but some member has counted for less than %s (stats\n"+
+			"reset on restart). Re-run later before deciding.\n\n", analyze.FormatWindow(f.MinWindow))
+		writeIdle(b, f.NotEnoughData)
+	}
+	if len(f.Kept) > 0 {
+		fmt.Fprintf(b, "### Kept despite no use (%d)\n\n", len(f.Kept))
+		b.WriteString("| Collection | Index | Why kept |\n|---|---|---|\n")
+		for _, k := range f.Kept {
+			fmt.Fprintf(b, "| `%s.%s` | %s | %s |\n", k.DB, k.Coll, ixName(k.Index), k.Reason)
+		}
+		b.WriteString("\n")
+	}
+
+	writeDropCommands(b, f)
+}
+
+func writeIdle(b *strings.Builder, idle []analyze.IdleIndex) {
+	b.WriteString("| Collection | Index | Observed for | Ops per member |\n|---|---|---|---|\n")
+	for _, i := range idle {
+		var ops []string
+		for _, u := range i.Usage {
+			ops = append(ops, fmt.Sprintf("`%s`: %d", u.Host, u.Ops))
+		}
+		fmt.Fprintf(b, "| `%s.%s` | %s | %s | %s |\n", i.DB, i.Coll, ixName(i.Index),
+			analyze.FormatWindow(i.Window), strings.Join(ops, ", "))
+	}
+	b.WriteString("\n")
+}
+
+func writeDropCommands(b *strings.Builder, f *analyze.IndexFindings) {
+	type drop struct {
+		db, coll string
+		ix       ingest.Index
+		why      string
+	}
+	var drops []drop
+	seen := map[string]bool{}
+	add := func(db, coll string, ix ingest.Index, why string) {
+		k := db + "." + coll + "." + ix.Name
+		if !seen[k] {
+			seen[k] = true
+			drops = append(drops, drop{db, coll, ix, why})
+		}
+	}
+	for _, r := range f.Redundant {
+		why := "redundant with " + r.CoveredBy.Name
+		if r.ByRecommendation > 0 {
+			why = fmt.Sprintf("redundant once recommendation #%d exists: create it first", r.ByRecommendation)
+		}
+		add(r.DB, r.Coll, r.Index, why)
+	}
+	for _, u := range f.Unused {
+		add(u.DB, u.Coll, u.Index, "unused for "+analyze.FormatWindow(u.Window))
+	}
+	if len(drops) == 0 {
+		return
+	}
+	b.WriteString("### Drop commands\n\n")
+	b.WriteString("Commented out on purpose. Hide first (reversible with `unhideIndex`), watch\n" +
+		"for slower queries for a while, then drop.\n\n```js\n")
+	for _, d := range drops {
+		coll := fmt.Sprintf("db.getSiblingDB(%s).getCollection(%s)", strconv.Quote(d.db), strconv.Quote(d.coll))
+		fmt.Fprintf(b, "// %s.%s %s: %s\n", d.db, d.coll, d.ix.Name, d.why)
+		if !d.ix.Hidden {
+			fmt.Fprintf(b, "// %s.hideIndex(%s)\n", coll, strconv.Quote(d.ix.Name))
+		}
+		fmt.Fprintf(b, "// %s.dropIndex(%s)\n", coll, strconv.Quote(d.ix.Name))
+	}
+	b.WriteString("```\n")
+}
+
+func ixName(ix ingest.Index) string {
+	s := fmt.Sprintf("`%s` `%s`", ix.Name, ingest.KeysString(ix.Keys))
+	if ix.Hidden {
+		s += " (hidden)"
+	}
+	return s
 }
