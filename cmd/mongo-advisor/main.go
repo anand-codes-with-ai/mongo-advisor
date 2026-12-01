@@ -21,8 +21,12 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
-// version is overridden at release time via -ldflags "-X main.version=...".
-var version = "dev"
+// Set at release time by GoReleaser via -ldflags "-X main.version=...".
+var (
+	version = "dev"
+	commit  = "none"
+	date    = "unknown"
+)
 
 const usage = `Usage:
   mongo-advisor scan --uri URI [--db NAME]... [flags]
@@ -44,7 +48,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	switch args[0] {
 	case "version":
-		fmt.Fprintln(stdout, version)
+		fmt.Fprintf(stdout, "mongo-advisor %s (commit %s, built %s)\n", version, commit, date)
 		return 0
 	case "scan":
 		return scan(args[1:], stdout, stderr)
