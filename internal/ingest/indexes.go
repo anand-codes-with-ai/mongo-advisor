@@ -25,6 +25,34 @@ type Index struct {
 	Sparse    bool
 	Partial   bool
 	Collation bool
+	Hidden    bool
+	TTL       bool // has expireAfterSeconds
+}
+
+// indexSpec is an index specification as listIndexes and $indexStats (spec)
+// return it.
+type indexSpec struct {
+	Name                    string        `bson:"name"`
+	Key                     bson.D        `bson:"key"`
+	Unique                  bool          `bson:"unique"`
+	Sparse                  bool          `bson:"sparse"`
+	Hidden                  bool          `bson:"hidden"`
+	PartialFilterExpression bson.Raw      `bson:"partialFilterExpression"`
+	Collation               bson.Raw      `bson:"collation"`
+	ExpireAfterSeconds      bson.RawValue `bson:"expireAfterSeconds"`
+}
+
+func (s indexSpec) index() Index {
+	return Index{
+		Name:      s.Name,
+		Keys:      ParseKeys(s.Key),
+		Unique:    s.Unique,
+		Sparse:    s.Sparse,
+		Partial:   s.PartialFilterExpression != nil,
+		Collation: s.Collation != nil,
+		Hidden:    s.Hidden,
+		TTL:       s.ExpireAfterSeconds.Type != 0,
+	}
 }
 
 // Btree reports whether every key is an ascending/descending key.
@@ -93,25 +121,11 @@ func ListIndexes(ctx context.Context, client *mongo.Client, db, coll string) ([]
 	defer func() { _ = cur.Close(ctx) }()
 	var out []Index
 	for cur.Next(ctx) {
-		var spec struct {
-			Name                    string   `bson:"name"`
-			Key                     bson.D   `bson:"key"`
-			Unique                  bool     `bson:"unique"`
-			Sparse                  bool     `bson:"sparse"`
-			PartialFilterExpression bson.Raw `bson:"partialFilterExpression"`
-			Collation               bson.Raw `bson:"collation"`
-		}
+		var spec indexSpec
 		if err := cur.Decode(&spec); err != nil {
 			return nil, fmt.Errorf("listIndexes %s.%s: %w", db, coll, err)
 		}
-		out = append(out, Index{
-			Name:      spec.Name,
-			Keys:      ParseKeys(spec.Key),
-			Unique:    spec.Unique,
-			Sparse:    spec.Sparse,
-			Partial:   spec.PartialFilterExpression != nil,
-			Collation: spec.Collation != nil,
-		})
+		out = append(out, spec.index())
 	}
 	return out, cur.Err()
 }

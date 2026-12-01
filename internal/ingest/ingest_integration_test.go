@@ -11,6 +11,7 @@ import (
 	"github.com/anand-codes-with-ai/mongo-advisor/internal/ingest"
 	"github.com/anand-codes-with-ai/mongo-advisor/internal/shape"
 	"github.com/anand-codes-with-ai/mongo-advisor/internal/workload"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
@@ -115,5 +116,72 @@ func TestListIndexes(t *testing.T) {
 	}
 	if !byKeys["{ username: 1 }"].Unique || byKeys["{ email: 1 }"].Unique {
 		t.Errorf("unique flags wrong: %+v", got)
+	}
+}
+
+// TestIndexStatsPerMember checks $indexStats is read from every member, and
+// that a query served only by a secondary shows up as usage on that member.
+func TestIndexStatsPerMember(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	uri := env("MONGO_URI", "mongodb://localhost:27017/?directConnection=true")
+	client, err := mongo.Connect(options.Client().ApplyURI(uri))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = client.Disconnect(context.Background()) }()
+	if err := workload.Seed(ctx, client); err != nil {
+		t.Fatal(err)
+	}
+
+	legacy := func() ingest.IndexUsage {
+		t.Helper()
+		// Wait until every member has replicated the index.
+		for range 50 {
+			st, err := ingest.ReadIndexStats(ctx, uri, client, []string{workload.DB})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !st.Complete() || len(st.Members) != 3 {
+				t.Fatalf("members: %+v", st.Members)
+			}
+			for _, u := range st.Indexes {
+				if u.Coll == "users" && u.Name == "legacyCode_1" && len(u.Usage) == 3 {
+					return u
+				}
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		t.Fatal("legacyCode_1 not on all 3 members")
+		return ingest.IndexUsage{}
+	}
+
+	for _, m := range legacy().Usage {
+		if m.Ops != 0 || m.Since.IsZero() {
+			t.Errorf("before secondary read: %+v", m)
+		}
+	}
+
+	const secondary = "localhost:27117"
+	sc, err := mongo.Connect(options.Client().ApplyURI(uri).SetHosts([]string{secondary}).SetDirect(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sc.Disconnect(context.Background()) }()
+	cur, err := sc.Database(workload.DB).Collection("users").Find(ctx,
+		bson.D{{Key: "legacyCode", Value: "L00001"}}, options.Find().SetHint("legacyCode_1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cur.Close(ctx)
+
+	for _, m := range legacy().Usage {
+		want := int64(0)
+		if m.Host == secondary {
+			want = 1
+		}
+		if m.Ops != want {
+			t.Errorf("after secondary read: %s ops %d, want %d", m.Host, m.Ops, want)
+		}
 	}
 }
