@@ -22,6 +22,7 @@ func TestRunExitCodes(t *testing.T) {
 		{[]string{"scan", "--log", "f", "extra"}, 2},
 		{[]string{"scan", "--log", "/nonexistent"}, 1},
 		{[]string{"scan", "--log", "../../testdata/logv2/mongod-8.2.log"}, 0},
+		{[]string{"scan", "--log", "../../testdata/logv2/mongod-8.2.log", "--format", "json"}, 0},
 	}
 	for _, tt := range tests {
 		if got := run(tt.args, io.Discard, io.Discard); got != tt.want {

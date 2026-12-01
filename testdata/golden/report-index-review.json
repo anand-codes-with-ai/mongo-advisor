@@ -1,0 +1,252 @@
+{
+  "schema_version": 1,
+  "input": {
+    "sources": [
+      "system.profile on the connected node"
+    ],
+    "index_source": "listIndexes on the connected node",
+    "first_seen": null,
+    "last_seen": null,
+    "operations": 0,
+    "records": 0,
+    "shapes": 0,
+    "skipped": {},
+    "profilers": [],
+    "options": {
+      "min_waste": 100,
+      "min_window_seconds": 604800
+    }
+  },
+  "recommendations": [
+    {
+      "rank": 1,
+      "db": "shop",
+      "collection": "orders",
+      "keys": [
+        {
+          "field": "status",
+          "direction": 1
+        },
+        {
+          "field": "date",
+          "direction": -1
+        }
+      ],
+      "impact": 1000,
+      "executions": 10,
+      "examined": 0,
+      "returned": 0,
+      "reasons": [
+        "COLLSCAN"
+      ],
+      "current_plans": [],
+      "shapes": [],
+      "notes": [],
+      "create_command": "db.getSiblingDB(\"shop\").getCollection(\"orders\").createIndex({ \"status\": 1, \"date\": -1 })"
+    }
+  ],
+  "already_indexed": [],
+  "unsupported": [],
+  "efficient_shapes": 0,
+  "index_review": {
+    "members": [
+      {
+        "host": "db1:27017",
+        "state": "PRIMARY"
+      },
+      {
+        "host": "db2:27017",
+        "state": "SECONDARY"
+      }
+    ],
+    "complete": true,
+    "min_window_seconds": 604800,
+    "redundant": [
+      {
+        "db": "shop",
+        "collection": "orders",
+        "index": {
+          "name": "customer_1",
+          "keys": [
+            {
+              "field": "customer",
+              "direction": 1
+            }
+          ]
+        },
+        "covered_by": {
+          "name": "customer_1_date_-1",
+          "keys": [
+            {
+              "field": "customer",
+              "direction": 1
+            },
+            {
+              "field": "date",
+              "direction": -1
+            }
+          ]
+        }
+      },
+      {
+        "db": "shop",
+        "collection": "orders",
+        "index": {
+          "name": "status_1",
+          "keys": [
+            {
+              "field": "status",
+              "direction": 1
+            }
+          ]
+        },
+        "covered_by": {
+          "keys": [
+            {
+              "field": "status",
+              "direction": 1
+            },
+            {
+              "field": "date",
+              "direction": -1
+            }
+          ]
+        },
+        "by_recommendation": 1
+      }
+    ],
+    "unused": [
+      {
+        "db": "shop",
+        "collection": "orders",
+        "index": {
+          "name": "coupon_1",
+          "keys": [
+            {
+              "field": "coupon",
+              "direction": 1
+            }
+          ]
+        },
+        "window_seconds": 2592000,
+        "usage": [
+          {
+            "host": "db1:27017",
+            "ops": 0,
+            "since": "2026-11-01T00:00:00Z"
+          },
+          {
+            "host": "db2:27017",
+            "ops": 0,
+            "since": "2026-11-01T00:00:00Z"
+          }
+        ]
+      },
+      {
+        "db": "shop",
+        "collection": "orders",
+        "index": {
+          "name": "old_1",
+          "keys": [
+            {
+              "field": "old",
+              "direction": 1
+            }
+          ],
+          "hidden": true
+        },
+        "window_seconds": 2592000,
+        "usage": [
+          {
+            "host": "db1:27017",
+            "ops": 0,
+            "since": "2026-11-01T00:00:00Z"
+          },
+          {
+            "host": "db2:27017",
+            "ops": 0,
+            "since": "2026-11-01T00:00:00Z"
+          }
+        ]
+      }
+    ],
+    "not_enough_data": [
+      {
+        "db": "shop",
+        "collection": "orders",
+        "index": {
+          "name": "promo_1",
+          "keys": [
+            {
+              "field": "promo",
+              "direction": 1
+            }
+          ]
+        },
+        "window_seconds": 259200,
+        "usage": [
+          {
+            "host": "db1:27017",
+            "ops": 0,
+            "since": "2026-11-28T00:00:00Z"
+          },
+          {
+            "host": "db2:27017",
+            "ops": 0,
+            "since": "2026-11-28T00:00:00Z"
+          }
+        ]
+      }
+    ],
+    "kept": [
+      {
+        "db": "shop",
+        "collection": "orders",
+        "index": {
+          "name": "sku_1",
+          "keys": [
+            {
+              "field": "sku",
+              "direction": 1
+            }
+          ],
+          "unique": true
+        },
+        "reason": "no reads, but it enforces uniqueness"
+      }
+    ],
+    "drops": [
+      {
+        "db": "shop",
+        "collection": "orders",
+        "index": "customer_1",
+        "why": "redundant with customer_1_date_-1",
+        "hide_command": "db.getSiblingDB(\"shop\").getCollection(\"orders\").hideIndex(\"customer_1\")",
+        "drop_command": "db.getSiblingDB(\"shop\").getCollection(\"orders\").dropIndex(\"customer_1\")"
+      },
+      {
+        "db": "shop",
+        "collection": "orders",
+        "index": "status_1",
+        "why": "redundant once recommendation #1 exists: create it first",
+        "hide_command": "db.getSiblingDB(\"shop\").getCollection(\"orders\").hideIndex(\"status_1\")",
+        "drop_command": "db.getSiblingDB(\"shop\").getCollection(\"orders\").dropIndex(\"status_1\")"
+      },
+      {
+        "db": "shop",
+        "collection": "orders",
+        "index": "coupon_1",
+        "why": "unused for 30d 0h",
+        "hide_command": "db.getSiblingDB(\"shop\").getCollection(\"orders\").hideIndex(\"coupon_1\")",
+        "drop_command": "db.getSiblingDB(\"shop\").getCollection(\"orders\").dropIndex(\"coupon_1\")"
+      },
+      {
+        "db": "shop",
+        "collection": "orders",
+        "index": "old_1",
+        "why": "unused for 30d 0h",
+        "drop_command": "db.getSiblingDB(\"shop\").getCollection(\"orders\").dropIndex(\"old_1\")"
+      }
+    ]
+  }
+}

@@ -70,8 +70,7 @@ func Markdown(w io.Writer, in Input) error {
 			"also slows writes to its collection.\n\n```js\n")
 		for i, rec := range r.Recommendations {
 			fmt.Fprintf(b, "// %d. impact %d\n", i+1, rec.Impact)
-			fmt.Fprintf(b, "db.getSiblingDB(%s).getCollection(%s).createIndex(%s)\n",
-				strconv.Quote(rec.DB), strconv.Quote(rec.Coll), jsKeys(rec.Keys))
+			fmt.Fprintln(b, createCommand(rec))
 		}
 		b.WriteString("```\n\n")
 	}
@@ -153,6 +152,16 @@ func window(shapes []shape.Shape) (first, last time.Time) {
 		}
 	}
 	return first, last
+}
+
+func createCommand(r analyze.Recommendation) string {
+	return fmt.Sprintf("db.getSiblingDB(%s).getCollection(%s).createIndex(%s)",
+		strconv.Quote(r.DB), strconv.Quote(r.Coll), jsKeys(r.Keys))
+}
+
+func indexCommand(db, coll, verb, name string) string {
+	return fmt.Sprintf("db.getSiblingDB(%s).getCollection(%s).%s(%s)",
+		strconv.Quote(db), strconv.Quote(coll), verb, strconv.Quote(name))
 }
 
 // jsKeys renders a key pattern as a mongosh object with quoted field names.
@@ -251,12 +260,14 @@ func writeIdle(b *strings.Builder, idle []analyze.IdleIndex) {
 	b.WriteString("\n")
 }
 
-func writeDropCommands(b *strings.Builder, f *analyze.IndexFindings) {
-	type drop struct {
-		db, coll string
-		ix       ingest.Index
-		why      string
-	}
+type drop struct {
+	db, coll string
+	ix       ingest.Index
+	why      string
+}
+
+// dropList is every index the review suggests dropping, once each.
+func dropList(f *analyze.IndexFindings) []drop {
 	var drops []drop
 	seen := map[string]bool{}
 	add := func(db, coll string, ix ingest.Index, why string) {
@@ -276,6 +287,11 @@ func writeDropCommands(b *strings.Builder, f *analyze.IndexFindings) {
 	for _, u := range f.Unused {
 		add(u.DB, u.Coll, u.Index, "unused for "+analyze.FormatWindow(u.Window))
 	}
+	return drops
+}
+
+func writeDropCommands(b *strings.Builder, f *analyze.IndexFindings) {
+	drops := dropList(f)
 	if len(drops) == 0 {
 		return
 	}
@@ -283,12 +299,11 @@ func writeDropCommands(b *strings.Builder, f *analyze.IndexFindings) {
 	b.WriteString("Commented out on purpose. Hide first (reversible with `unhideIndex`), watch\n" +
 		"for slower queries for a while, then drop.\n\n```js\n")
 	for _, d := range drops {
-		coll := fmt.Sprintf("db.getSiblingDB(%s).getCollection(%s)", strconv.Quote(d.db), strconv.Quote(d.coll))
 		fmt.Fprintf(b, "// %s.%s %s: %s\n", d.db, d.coll, d.ix.Name, d.why)
 		if !d.ix.Hidden {
-			fmt.Fprintf(b, "// %s.hideIndex(%s)\n", coll, strconv.Quote(d.ix.Name))
+			fmt.Fprintf(b, "// %s\n", indexCommand(d.db, d.coll, "hideIndex", d.ix.Name))
 		}
-		fmt.Fprintf(b, "// %s.dropIndex(%s)\n", coll, strconv.Quote(d.ix.Name))
+		fmt.Fprintf(b, "// %s\n", indexCommand(d.db, d.coll, "dropIndex", d.ix.Name))
 	}
 	b.WriteString("```\n")
 }

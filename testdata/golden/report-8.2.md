@@ -2,7 +2,7 @@
 
 ## Input
 
-- Source: log `mongod-8.2.log`
+- Source: log mongod-8.2.log
 - Window: 2026-11-29T06:29:42Z to 2026-11-29T06:29:50Z (9s)
 - 11 operations in 9 query shapes (14 records read)
   - skipped 1: internal namespace

@@ -2,6 +2,7 @@ package report
 
 import (
 	"bytes"
+	"encoding/json"
 	"flag"
 	"os"
 	"path/filepath"
@@ -33,7 +34,7 @@ func TestMarkdownGolden(t *testing.T) {
 			}
 			shapes := g.Shapes()
 			in := Input{
-				Sources:         []string{"log `" + name + "`"},
+				Sources:         []string{"log " + name},
 				IndexSource:     "inferred from query plans in the log (only indexes some query used)",
 				Stats:           st,
 				Shapes:          shapes,
@@ -46,19 +47,8 @@ func TestMarkdownGolden(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			golden := filepath.Join("..", "..", "testdata", "golden", "report-"+v+".md")
-			if *update {
-				if err := os.WriteFile(golden, buf.Bytes(), 0o644); err != nil {
-					t.Fatal(err)
-				}
-			}
-			want, err := os.ReadFile(golden)
-			if err != nil {
-				t.Fatalf("%v (run go test ./internal/report -update)", err)
-			}
-			if !bytes.Equal(buf.Bytes(), want) {
-				t.Errorf("report differs from %s; run go test ./internal/report -update and review the diff\n%s", golden, buf.String())
-			}
+			checkGolden(t, "report-"+v+".md", buf.Bytes())
+			checkJSONGolden(t, "report-"+v+".json", in)
 		})
 	}
 }
@@ -111,19 +101,8 @@ func TestIndexReviewGolden(t *testing.T) {
 	if err := Markdown(&buf, in); err != nil {
 		t.Fatal(err)
 	}
-	golden := filepath.Join("..", "..", "testdata", "golden", "report-index-review.md")
-	if *update {
-		if err := os.WriteFile(golden, buf.Bytes(), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	want, err := os.ReadFile(golden)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(buf.Bytes(), want) {
-		t.Errorf("report differs from %s\n%s", golden, buf.String())
-	}
+	checkGolden(t, "report-index-review.md", buf.Bytes())
+	checkJSONGolden(t, "report-index-review.json", in)
 
 	// With a member unreadable, nothing may be called unused.
 	stats.Members[1].Err = "connection refused"
@@ -137,4 +116,45 @@ func TestIndexReviewGolden(t *testing.T) {
 		bytes.Contains(buf.Bytes(), []byte("dropIndex(\"coupon_1\")")) {
 		t.Errorf("incomplete stats rendered wrongly:\n%s", buf.String())
 	}
+}
+
+// checkGolden compares got with testdata/golden/name, rewriting it with -update.
+func checkGolden(t *testing.T, name string, got []byte) {
+	t.Helper()
+	golden := filepath.Join("..", "..", "testdata", "golden", name)
+	if *update {
+		if err := os.WriteFile(golden, got, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(golden)
+	if err != nil {
+		t.Fatalf("%v (run go test ./internal/report -update)", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("output differs from %s; run go test ./internal/report -update and review the diff\n%s", golden, got)
+	}
+}
+
+// checkJSONGolden renders in as JSON, checks it parses with no null lists,
+// and compares it with its golden file.
+func checkJSONGolden(t *testing.T, name string, in Input) {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := JSON(&buf, in); err != nil {
+		t.Fatal(err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &parsed); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	for _, k := range []string{"recommendations", "already_indexed", "unsupported"} {
+		if _, ok := parsed[k].([]any); !ok {
+			t.Errorf("%s: %q is not a list: %v", name, k, parsed[k])
+		}
+	}
+	if parsed["schema_version"] != float64(SchemaVersion) {
+		t.Errorf("schema_version = %v", parsed["schema_version"])
+	}
+	checkGolden(t, name, buf.Bytes())
 }

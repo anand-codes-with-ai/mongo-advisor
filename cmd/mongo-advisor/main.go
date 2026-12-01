@@ -96,9 +96,6 @@ func scan(args []string, stdout, stderr io.Writer) int {
 	case *format != "markdown" && *format != "json":
 		fmt.Fprintf(stderr, "invalid --format %q: want markdown or json\n", *format)
 		return 2
-	case *format == "json":
-		fmt.Fprintln(stderr, "--format json: not implemented yet")
-		return 1
 	}
 
 	in, err := collect(*uri, logs, dbs, analyze.Options{MinWaste: *minWaste, MinWindow: *minWindow})
@@ -107,7 +104,11 @@ func scan(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	var buf bytes.Buffer
-	if err := report.Markdown(&buf, in); err != nil {
+	render := report.Markdown
+	if *format == "json" {
+		render = report.JSON
+	}
+	if err := render(&buf, in); err != nil {
 		fmt.Fprintln(stderr, "scan:", err)
 		return 1
 	}
@@ -145,7 +146,7 @@ func collect(uri string, logs, dbs []string, opts analyze.Options) (report.Input
 			if err := readLog(p, &in.Stats, g.Add); err != nil {
 				return in, err
 			}
-			in.Sources = append(in.Sources, "log `"+p+"`")
+			in.Sources = append(in.Sources, "log "+p)
 		}
 	} else {
 		// No overall timeout: a large system.profile may take a while.

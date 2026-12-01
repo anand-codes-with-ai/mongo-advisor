@@ -1,0 +1,172 @@
+{
+  "schema_version": 1,
+  "input": {
+    "sources": [
+      "log mongod-8.2.log"
+    ],
+    "index_source": "inferred from query plans in the log (only indexes some query used)",
+    "first_seen": "2026-11-29T06:29:42.029Z",
+    "last_seen": "2026-11-29T06:29:50.692Z",
+    "operations": 11,
+    "records": 14,
+    "shapes": 9,
+    "skipped": {
+      "internal namespace": 1,
+      "truncated command": 1,
+      "unsupported command insert": 1
+    },
+    "profilers": [],
+    "options": {
+      "min_waste": 100,
+      "min_window_seconds": 604800
+    }
+  },
+  "recommendations": [
+    {
+      "rank": 1,
+      "db": "advisor_test",
+      "collection": "orders",
+      "keys": [
+        {
+          "field": "customerId",
+          "direction": 1
+        },
+        {
+          "field": "status",
+          "direction": 1
+        }
+      ],
+      "impact": 240074,
+      "executions": 2,
+      "examined": 240105,
+      "returned": 31,
+      "reasons": [
+        "COLLSCAN",
+        "examined 10x+ returned"
+      ],
+      "current_plans": [
+        "COLLSCAN",
+        "IXSCAN { status: 1 }"
+      ],
+      "shapes": [
+        "advisor_test.orders find {customerId:eq,status:eq}",
+        "advisor_test.orders find {customerId:eq}"
+      ],
+      "notes": [],
+      "create_command": "db.getSiblingDB(\"advisor_test\").getCollection(\"orders\").createIndex({ \"customerId\": 1, \"status\": 1 })"
+    },
+    {
+      "rank": 2,
+      "db": "advisor_test",
+      "collection": "orders",
+      "keys": [
+        {
+          "field": "region",
+          "direction": 1
+        },
+        {
+          "field": "createdAt",
+          "direction": 1
+        }
+      ],
+      "impact": 50016,
+      "executions": 2,
+      "examined": 50336,
+      "returned": 320,
+      "reasons": [
+        "examined 10x+ returned",
+        "in-memory sort"
+      ],
+      "current_plans": [
+        "IXSCAN { region: 1 }"
+      ],
+      "shapes": [
+        "advisor_test.orders find {createdAt:range,region:eq}",
+        "advisor_test.orders find {region:eq} sort{createdAt:1}"
+      ],
+      "notes": [],
+      "create_command": "db.getSiblingDB(\"advisor_test\").getCollection(\"orders\").createIndex({ \"region\": 1, \"createdAt\": 1 })"
+    },
+    {
+      "rank": 3,
+      "db": "advisor_test",
+      "collection": "orders",
+      "keys": [
+        {
+          "field": "region",
+          "direction": 1
+        },
+        {
+          "field": "status",
+          "direction": 1
+        },
+        {
+          "field": "total",
+          "direction": -1
+        }
+      ],
+      "impact": 40192,
+      "executions": 1,
+      "examined": 40202,
+      "returned": 10,
+      "reasons": [
+        "examined 10x+ returned",
+        "in-memory sort"
+      ],
+      "current_plans": [
+        "IXSCAN { status: 1 }"
+      ],
+      "shapes": [
+        "advisor_test.orders aggregate {region:eq,status:eq} sort{total:-1}"
+      ],
+      "notes": [],
+      "create_command": "db.getSiblingDB(\"advisor_test\").getCollection(\"orders\").createIndex({ \"region\": 1, \"status\": 1, \"total\": -1 })"
+    },
+    {
+      "rank": 4,
+      "db": "advisor_test",
+      "collection": "orders",
+      "keys": [
+        {
+          "field": "status",
+          "direction": 1
+        },
+        {
+          "field": "createdAt",
+          "direction": -1
+        },
+        {
+          "field": "total",
+          "direction": 1
+        }
+      ],
+      "impact": 39776,
+      "executions": 1,
+      "examined": 39826,
+      "returned": 50,
+      "reasons": [
+        "examined 10x+ returned",
+        "in-memory sort"
+      ],
+      "current_plans": [
+        "IXSCAN { status: 1 }"
+      ],
+      "shapes": [
+        "advisor_test.orders find {status:eq,total:range} sort{createdAt:-1}"
+      ],
+      "notes": [],
+      "create_command": "db.getSiblingDB(\"advisor_test\").getCollection(\"orders\").createIndex({ \"status\": 1, \"createdAt\": -1, \"total\": 1 })"
+    }
+  ],
+  "already_indexed": [],
+  "unsupported": [
+    {
+      "shape": "advisor_test.orders find unsupported($or)",
+      "executions": 1,
+      "wasted_reads": 15
+    }
+  ],
+  "efficient_shapes": 2,
+  "index_review": null,
+  "index_review_skipped": "needs --uri (listIndexes and $indexStats on every member)."
+}
