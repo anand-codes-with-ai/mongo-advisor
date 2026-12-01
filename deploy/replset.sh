@@ -9,6 +9,7 @@ for port in 27017 27117 27217; do
   log=/var/log/mongodb/mongod.log
   [ "$port" != 27017 ] && log="/var/log/mongodb/mongod-$port.log"
   mongod --replSet=rs0 --bind_ip_all --port="$port" --dbpath="/data/db/$port" \
-    --profile=1 --slowms=0 --logpath="$log" &
+    --profile=1 --slowms=0 --logpath="$log" \
+    --wiredTigerCacheSizeGB=0.25 & # default is ~50% of RAM each: 3 would overcommit
 done
 wait -n # exit, and fail the container, if any mongod exits
