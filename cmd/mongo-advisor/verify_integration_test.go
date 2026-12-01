@@ -86,6 +86,7 @@ func TestRecommendationsFixWorkload(t *testing.T) {
 		afterByKey[s.Key] = s
 	}
 	perExec := func(s shape.Shape) int64 { return max(s.KeysExamined, s.DocsExamined) / max(s.Count, 1) }
+	msPerExec := func(s shape.Shape) float64 { return float64(s.Millis) / float64(max(s.Count, 1)) }
 	for _, r := range before.Result.Recommendations {
 		for _, key := range r.Shapes {
 			var b shape.Shape
@@ -99,7 +100,9 @@ func TestRecommendationsFixWorkload(t *testing.T) {
 				t.Errorf("%s missing after applying indexes", key)
 				continue
 			}
-			t.Logf("%s: examined/exec %d -> %d, plan %v", key, perExec(b), perExec(a), a.Plans)
+			// Printed with -v; the README's before/after table comes from these lines in CI.
+			t.Logf("RESULT %s | examined/exec %d -> %d | ms/exec %.1f -> %.1f | plan %v",
+				key, perExec(b), perExec(a), msPerExec(b), msPerExec(a), a.Plans)
 			if perExec(a)*10 > perExec(b) {
 				t.Errorf("%s: examined/exec %d -> %d, want at least 10x less", key, perExec(b), perExec(a))
 			}

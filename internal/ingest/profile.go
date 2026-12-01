@@ -88,7 +88,8 @@ type ProfileStatus struct {
 	Level       int
 	SlowMS      int
 	SampleRate  float64
-	Entries     int // documents read from system.profile
+	Entries     int    // documents read from system.profile
+	LevelError  string // why the level could not be read; Level is -1 then
 	First, Last time.Time
 }
 
@@ -118,13 +119,23 @@ func ReadProfile(ctx context.Context, client *mongo.Client, dbs []string, st *St
 			SlowMS     int     `bson:"slowms"`
 			SampleRate float64 `bson:"sampleRate"`
 		}
+		ps := ProfileStatus{DB: name}
+		// Reading the level may need more privileges than reading
+		// system.profile (clusterMonitor allows the latter). Do not fail on it.
 		if err := db.RunCommand(ctx, bson.D{{Key: "profile", Value: -1}}).Decode(&level); err != nil {
-			return nil, fmt.Errorf("profiling status of %s: %w", name, err)
+			ps.Level, ps.LevelError = -1, err.Error()
+			if !explicit {
+				n, err := db.Collection("system.profile").EstimatedDocumentCount(ctx)
+				if err != nil || n == 0 {
+					continue // cannot tell if profiling is on, and nothing to read
+				}
+			}
+		} else {
+			if level.Was == 0 && !explicit {
+				continue
+			}
+			ps.Level, ps.SlowMS, ps.SampleRate = level.Was, level.SlowMS, level.SampleRate
 		}
-		if level.Was == 0 && !explicit {
-			continue
-		}
-		ps := ProfileStatus{DB: name, Level: level.Was, SlowMS: level.SlowMS, SampleRate: level.SampleRate}
 
 		filter := bson.D{{Key: "op", Value: bson.D{{Key: "$in", Value: bson.A{"query", "command", "getmore"}}}}}
 		cur, err := db.Collection("system.profile").Find(ctx, filter)

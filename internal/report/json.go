@@ -45,6 +45,7 @@ type jsonProfiler struct {
 	SlowMS     int     `json:"slowms"`
 	SampleRate float64 `json:"sample_rate"`
 	Entries    int     `json:"entries"`
+	LevelError string  `json:"level_error,omitempty"` // level is -1 when set
 }
 
 type jsonOptions struct {
@@ -180,7 +181,7 @@ func JSON(w io.Writer, in Input) error {
 		out.Input.Skipped[k] = v
 	}
 	for _, p := range in.Profiles {
-		out.Input.Profilers = append(out.Input.Profilers, jsonProfiler{p.DB, p.Level, p.SlowMS, p.SampleRate, p.Entries})
+		out.Input.Profilers = append(out.Input.Profilers, jsonProfiler{p.DB, p.Level, p.SlowMS, p.SampleRate, p.Entries, p.LevelError})
 	}
 	for i, rec := range r.Recommendations {
 		out.Recommendations = append(out.Recommendations, jsonRecommendation{

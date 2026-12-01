@@ -130,6 +130,10 @@ func writeInput(b *strings.Builder, in Input) {
 		fmt.Fprintf(b, "  - skipped %d: %s\n", in.Stats.Skipped[r], r)
 	}
 	for _, p := range in.Profiles {
+		if p.LevelError != "" {
+			fmt.Fprintf(b, "- Profiler on `%s`: settings unknown (%s), %d entries\n", p.DB, p.LevelError, p.Entries)
+			continue
+		}
 		fmt.Fprintf(b, "- Profiler on `%s`: level %d, slowms %d, sampleRate %g, %d entries\n",
 			p.DB, p.Level, p.SlowMS, p.SampleRate, p.Entries)
 	}
