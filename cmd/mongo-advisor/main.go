@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -27,6 +28,27 @@ var (
 	commit  = "none"
 	date    = "unknown"
 )
+
+// buildVersion fills what the ldflags left unset from the build info Go
+// embeds in every binary: the module version for `go install ...@vX.Y.Z`,
+// and the VCS revision and time for a `go build` in a git checkout.
+func buildVersion(v, c, d string, bi *debug.BuildInfo) (string, string, string) {
+	if bi == nil {
+		return v, c, d
+	}
+	if mv := bi.Main.Version; v == "dev" && mv != "" && mv != "(devel)" {
+		v = strings.TrimPrefix(mv, "v") // GoReleaser versions have no "v"
+	}
+	for _, s := range bi.Settings {
+		switch {
+		case s.Key == "vcs.revision" && c == "none":
+			c = s.Value
+		case s.Key == "vcs.time" && d == "unknown":
+			d = s.Value
+		}
+	}
+	return v, c, d
+}
 
 const usage = `Usage:
   mongo-advisor scan --uri URI [--db NAME]... [flags]
@@ -48,7 +70,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	switch args[0] {
 	case "version":
-		fmt.Fprintf(stdout, "mongo-advisor %s (commit %s, built %s)\n", version, commit, date)
+		bi, _ := debug.ReadBuildInfo()
+		v, c, d := buildVersion(version, commit, date, bi)
+		fmt.Fprintf(stdout, "mongo-advisor %s (commit %s, built %s)\n", v, c, d)
 		return 0
 	case "scan":
 		return scan(args[1:], stdout, stderr)
