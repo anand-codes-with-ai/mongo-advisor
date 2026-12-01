@@ -24,6 +24,7 @@ Try it (prints a markdown report):
 
 ```sh
 go run ./cmd/mongo-advisor scan --log deploy/logs/mongod.log
+go run ./cmd/mongo-advisor scan --log deploy/logs/mongod.log --format json   # machine-readable, schema_version 1
 go run ./cmd/mongo-advisor scan --uri 'mongodb://localhost:27017/?directConnection=true'
 # log analysis, with real index metadata from a connection:
 go run ./cmd/mongo-advisor scan --log deploy/logs/mongod.log --uri 'mongodb://localhost:27017/?directConnection=true'

@@ -3,12 +3,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/anand-codes-with-ai/mongo-advisor/internal/analyze"
+	"github.com/anand-codes-with-ai/mongo-advisor/internal/report"
 	"github.com/anand-codes-with-ai/mongo-advisor/internal/workload"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -74,6 +77,26 @@ func TestIndexReview(t *testing.T) {
 
 	got := review(noWindow)
 	t.Logf("findings: %v", got)
+
+	// The JSON output carries the same review.
+	in, err := collect(uri, nil, []string{workload.DB}, noWindow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := report.JSON(&buf, in); err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		IndexReview struct {
+			Complete bool              `json:"complete"`
+			Members  []json.RawMessage `json:"members"`
+		} `json:"index_review"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &parsed); err != nil || !parsed.IndexReview.Complete || len(parsed.IndexReview.Members) != 3 {
+		t.Errorf("JSON index review: %+v, err %v", parsed, err)
+	}
+
 	// F: which of email_1 / email_1_createdAt_1 the planner uses is not
 	// deterministic. Either email_1 is redundant (the compound is used), or
 	// email_1 is kept and the compound is unused. Never drop both.
@@ -116,7 +139,7 @@ func TestIndexReview(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = cur.Close(ctx)
-	in, err := collect(uri, nil, []string{workload.DB}, noWindow)
+	in, err = collect(uri, nil, []string{workload.DB}, noWindow)
 	if err != nil {
 		t.Fatal(err)
 	}
