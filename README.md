@@ -1,42 +1,220 @@
 # mongo-advisor
 
-Deterministic index advisor for self-hosted MongoDB. It reads `system.profile`
-or mongod logv2 slow-query logs and recommends indexes to create and drop.
-No LLM, single static binary.
+An index advisor for self-hosted MongoDB. It reads what your workload actually
+did, from `system.profile` or mongod's JSON slow-query log, and tells you which
+indexes to create and which to drop, with the commands to do it.
 
-**Status: under development, not usable yet.** See [CLAUDE.md](CLAUDE.md) for
-the design and milestones.
+- **Deterministic.** The same input always gives the same report. No LLM, no
+  sampling, no guessing.
+- **One static binary.** No dependencies. Works on air-gapped hosts. Log
+  analysis needs no database connection.
+- **Read-only.** It never creates, hides or drops an index. It prints the
+  commands; you decide.
+
+MongoDB's own Performance Advisor is only available in Atlas (M10 and up) and in
+the paid Ops Manager / Cloud Manager. The open-source alternatives are
+experimental, unmaintained heuristics, LLM-based, or analyze logs without
+suggesting indexes, and many log tools stopped working when MongoDB 4.4
+switched to structured JSON logs. mongo-advisor is meant to fill that gap for
+self-hosted replica sets and standalone servers.
+
+## Install
+
+Download a binary for Linux, macOS or Windows (amd64/arm64) from the
+[releases page](https://github.com/anand-codes-with-ai/mongo-advisor/releases),
+or build it with Go 1.25+:
+
+```sh
+go install github.com/anand-codes-with-ai/mongo-advisor/cmd/mongo-advisor@latest
+```
+
+## Quick start
+
+```sh
+# Offline: analyze slow-query logs (rotated and .gz files are fine)
+mongo-advisor scan --log /var/log/mongodb/mongod.log --log mongod.log.1.gz
+
+# Live: read system.profile, list indexes, and review index usage on every member
+mongo-advisor scan --uri 'mongodb://advisor:...@db1,db2,db3/?replicaSet=rs0'
+
+# Both: the workload from logs, index facts from the connection
+mongo-advisor scan --log mongod.log --uri 'mongodb://...'
+
+# Machine-readable
+mongo-advisor scan --log mongod.log --format json --out report.json
+```
+
+Only operations slower than `slowms` reach the log or the profiler. For a short
+analysis window you can lower the threshold, for example
+`db.setProfilingLevel(1, { slowms: 20 })`; mind the extra log volume.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--log FILE` | | logv2 file to analyze, repeatable, `.gz` ok |
+| `--uri URI` | | connection: reads `system.profile` (without `--log`), lists indexes, reviews index usage |
+| `--db NAME` | all with profiling on | databases to read, repeatable (with `--uri` alone) |
+| `--min-waste N` | 100 | recommend only for queries averaging at least N wasted reads per execution (or any in-memory sort) |
+| `--min-window D` | `168h` | index usage observed for less than this on any member is "not enough data", never "unused" |
+| `--format` | `markdown` | `markdown` or `json` |
+| `--out FILE` | stdout | write the report to a file |
+
+## Example
+
+Report excerpt for the deliberately bad test workload in `deploy/` (MongoDB
+8.2, 3-member replica set):
+
+```markdown
+## Recommended indexes (4)
+
+| # | Collection | Index | Impact (wasted reads) | Executions | Examined per returned | Why | Current plan |
+|---|---|---|---:|---:|---:|---|---|
+| 1 | `advisor_test.orders` | `{ customerId: 1, status: 1 }` | 11999902 | 100 | 9804 | COLLSCAN, examined 10x+ returned | `COLLSCAN`, `IXSCAN { status: 1 }` |
+| 2 | `advisor_test.orders` | `{ region: 1, createdAt: 1 }` | 2497872 | 50 | 2498 | examined 10x+ returned, in-memory sort | `IXSCAN { region: 1 }` |
+| 3 | `advisor_test.orders` | `{ region: 1, status: 1, total: -1 }` | 2000253 | 50 | 4001 | examined 10x+ returned, in-memory sort | `IXSCAN { status: 1 }` |
+| 4 | `advisor_test.orders` | `{ status: 1, createdAt: -1, total: 1 }` | 1997673 | 50 | 800 | examined 10x+ returned, in-memory sort | `IXSCAN { status: 1 }` |
+
+### Redundant indexes (2)
+
+| Collection | Index | Covered by |
+|---|---|---|
+| `advisor_test.orders` | `region_1` `{ region: 1 }` | recommendation #2 `{ region: 1, createdAt: 1 }`, once created |
+| `advisor_test.orders` | `status_1` `{ status: 1 }` | recommendation #4 `{ status: 1, createdAt: -1, total: 1 }`, once created |
+```
+
+The full report also has the `createIndex` commands, commented-out
+`hideIndex`/`dropIndex` commands, unused indexes with usage per member, and the
+query shapes it could not analyze.
+
+## Results on the test workload
+
+The integration test runs the workload, applies exactly the recommended
+indexes, runs the workload again and measures. Collections: 200,000 orders and
+20,000 users. Each query shape runs 50 times. Measured in CI (GitHub-hosted
+Ubuntu runner), from `system.profile`:
+
+| Query shape | Docs examined per execution | ms per execution, before (6.0 / 7.0 / 8.0) | after |
+|---|---|---|---|
+| `find {customerId:eq}` | 200,000 → 21 | 95.7 / 95.7 / 51.8 | < 1 |
+| `find {customerId:eq,status:eq}` | 40,022 → 3 | 58.5 / 54.4 / 35.1 | < 1 |
+| `find {region:eq} sort{createdAt:1}` | 49,977 → 20 | 64.8 / 68.1 / 45.9 | < 1 |
+| `aggregate {region:eq,status:eq} sort{total:-1}` | 40,015 → 10 | 59.6 / 61.1 / 40.4 | < 1 |
+| `find {status:eq,total:range} sort{createdAt:-1}` | 40,003 → 90 | 56.7 / 63.5 / 40.8 | < 1 |
+
+Every in-memory sort is gone, and a second analysis recommends nothing more.
+This is a **synthetic** workload built to have these problems. It shows the
+advisor finds and fixes them; it is not a benchmark of your system.
+
+Log reading streams and uses every core: about 210–240 MB/s on an 11-core
+laptop, with memory flat at a few hundred MB regardless of log size (a 3.2 GB
+log took 15 s).
+
+## How it works
+
+1. **Read** slow `find` and `aggregate` operations from the log (message id
+   51803) or `system.profile`. A `getMore` counts toward the query that opened
+   its cursor.
+2. **Normalize** each into a *query shape*: collection, the fields it filters
+   on and how (`eq`, `in`, `range`, `other`), and its sort. Values are dropped.
+   MongoDB's own `queryHash` differs across versions for the same query, so it
+   is kept only as a cross-reference.
+3. **Score** each shape. *Wasted reads* = `max(keysExamined, docsExamined) -
+   nReturned`, summed over executions. Shapes under `--min-waste` per execution
+   and without an in-memory sort are left alone.
+4. **Build an index** with MongoDB's
+   [ESR guideline](https://www.mongodb.com/docs/manual/tutorial/equality-sort-range-guideline/):
+   equality fields (alphabetical), then sort fields, then range fields.
+5. **Check existing indexes.** If one already fits the shape, the report says
+   "already indexed but still slow" instead of suggesting a duplicate.
+6. **Merge.** Identical suggestions combine, and a shorter suggestion folds
+   into a longer one that serves all its queries. Rank by total wasted reads.
+7. **Review existing indexes** (with `--uri`): redundant ones (a prefix of
+   another index, or of a recommendation) and unused ones (`$indexStats`).
+
+## Safety rules
+
+- Never creates, hides or drops anything. Drop commands are commented out and
+  hide first (`hideIndex` is reversible).
+- **Unused means unused on every member.** `$indexStats` is per node, and an
+  index idle on the primary may serve secondary reads. mongo-advisor reads every
+  data-bearing member (hidden ones included). If any member cannot be read,
+  nothing is reported as unused.
+- Usage stats reset when mongod restarts. If any member has counted for less
+  than `--min-window` (default 7 days), the index is "not enough data yet".
+- Never suggests dropping `_id`, unique indexes (they enforce a constraint),
+  TTL indexes (TTL deletes are not counted as use), or indexes still building.
+- Never suggests dropping both an index and the index that would replace it.
+
+## Permissions
+
+Read-only. With `--uri`, a user with these built-in roles is enough:
+
+```js
+db.getSiblingDB("admin").createUser({
+  user: "advisor",
+  pwd: passwordPrompt(),
+  roles: ["clusterMonitor", "readAnyDatabase"]
+})
+```
+
+`clusterMonitor` covers `replSetGetStatus`, `$indexStats` and reading
+`system.profile`. `readAnyDatabase` covers listing collections and indexes. If
+the profiling level cannot be read, the report says so and still reads the
+profile.
+
+## Limits
+
+- **Recorded operations only.** The log and the profiler see operations slower
+  than `slowms`, after `slowOpSampleRate` sampling. Counts are of recorded
+  operations, not of all traffic, and impact is a relative ranking, not a
+  promised saving.
+- **The workload is per node.** The profiler and the log describe one node. Run
+  it on each member that serves reads, or combine their logs with several
+  `--log` flags.
+- **Equality order is alphabetical.** Ordering by selectivity would need data
+  sampling. Check the suggested index with `explain()`.
+- **`$in` is treated as equality.** With a sort and 201 or more values, MongoDB
+  treats it as a range; the report notes when this applies.
+- Commands longer than the log's `maxLogSizeKB` (or the profiler's 50 KB) are
+  truncated by MongoDB and skipped. The report counts them.
+
+Not in v0.1:
+
+- `$or`, `$nor`, `$expr`, `$text` and complex `$in` optimization (reported as
+  "not analyzed")
+- `update`, `delete`, `findAndModify`, `count` and `distinct` filters (counted
+  as skipped)
+- multikey/array field subtleties
+- sharded clusters (mongos is rejected with an error)
+- any UI, daemon or automatic index changes
+- LLM features
+
+## JSON output
+
+`--format json` writes a stable format (`schema_version: 1`). Index keys are
+ordered lists (`[{"field": "status", "direction": 1}]`), lists are never
+`null`, and each recommendation and drop carries its mongosh command. Examples:
+[`testdata/golden/`](testdata/golden/).
 
 ## Development
 
 Requires Go 1.25+ and Docker.
 
 ```sh
-go test ./...                                         # unit tests
-
+go test ./...                                              # unit tests
 docker compose -f deploy/docker-compose.yml up -d --wait   # 3-member replica set
-go run ./deploy/seed                                  # load data, run bad workload
-go test -tags integration -p 1 -count=1 ./...
+go run ./deploy/seed                                       # load data, run the bad workload
+go run ./cmd/mongo-advisor scan --uri 'mongodb://localhost:27017/?directConnection=true'
+go test -tags integration -p 1 -count=1 ./...              # integration tests
 docker compose -f deploy/docker-compose.yml down -v
 ```
 
-Try it (prints a markdown report):
-
-```sh
-go run ./cmd/mongo-advisor scan --log deploy/logs/mongod.log
-go run ./cmd/mongo-advisor scan --log deploy/logs/mongod.log --format json   # machine-readable, schema_version 1
-go run ./cmd/mongo-advisor scan --uri 'mongodb://localhost:27017/?directConnection=true'
-# log analysis, with real index metadata from a connection:
-go run ./cmd/mongo-advisor scan --log deploy/logs/mongod.log --uri 'mongodb://localhost:27017/?directConnection=true'
-```
-
-`MONGO_VERSION` selects the image (default `8.0`; CI tests 6.0, 7.0, 8.0).
-Members: `localhost:27017` (primary), `localhost:27117`, `localhost:27217`, all
-in one container. Logs land in `deploy/logs/` (`mongod.log` is the primary).
-
-Note: `mongo:8.0` refuses to start on Linux kernels 6.19.0–7.0.13
+`MONGO_VERSION` selects the image (default `8.0`; CI tests 6.0, 7.0 and 8.0).
+The members are `localhost:27017` (primary), `localhost:27117` and
+`localhost:27217`, all in one container; logs land in `deploy/logs/`.
+`mongo:8.0` refuses to start on Linux kernels 6.19.0–7.0.13
 ([SERVER-121912](https://jira.mongodb.org/browse/SERVER-121912)), which
-includes some Docker Desktop VMs. Use `MONGO_VERSION=8.2` locally if you hit it.
+includes some Docker Desktop VMs: use `MONGO_VERSION=8.2` locally if you hit it.
+Golden reports are refreshed with `go test ./internal/report -update`.
 
 ## License
 
