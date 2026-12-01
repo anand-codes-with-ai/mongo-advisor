@@ -1,28 +1,33 @@
-# Local single-node replica set for development and integration tests.
+# Local 3-member replica set for development and integration tests.
 #   MONGO_VERSION=7.0 docker compose -f deploy/docker-compose.yml up -d --wait
-# Every operation goes to system.profile and the logv2 file (--slowms 0), so one
-# workload run produces both advisor inputs. Log file: deploy/logs/mongod.log.
-# On Linux, mongod runs as uid 999: create deploy/logs with mode 777 first, and
-# chmod the log file to read it (mongod creates it 0600).
+# All three mongod run in one container (see replset.sh). Every operation goes
+# to system.profile and the logv2 file (--slowms 0), so one workload run
+# produces both advisor inputs. Logs: deploy/logs/mongod.log (primary),
+# mongod-27117.log and mongod-27217.log.
+# mongod runs as root here: on Linux, chmod the log files to read them
+# (mongod creates them 0600).
 services:
   mongo:
     image: mongo:${MONGO_VERSION:-8.0}
-    command:
-      - --replSet=rs0
-      - --bind_ip_all
-      - --profile=1
-      - --slowms=0
-      - --logpath=/var/log/mongodb/mongod.log
+    entrypoint: ["/replset.sh"]
     ports:
       - "27017:27017"
+      - "27117:27117"
+      - "27217:27217"
     volumes:
+      - ./replset.sh:/replset.sh:ro
       - ./logs:/var/log/mongodb
     healthcheck:
-      # Initiates the replica set on first run, then reports healthy once PRIMARY.
+      # Initiates the replica set on first run; healthy once 27017 is primary
+      # and both other members are secondaries.
       test: >-
         mongosh --quiet --eval
-        "try { rs.status() } catch (e) { rs.initiate({_id: 'rs0', members: [{_id: 0, host: 'localhost:27017'}]}) }
-        quit(db.hello().isWritablePrimary ? 0 : 1)"
+        "try { rs.status() } catch (e) { rs.initiate({_id: 'rs0', members: [
+          {_id: 0, host: 'localhost:27017', priority: 2},
+          {_id: 1, host: 'localhost:27117'},
+          {_id: 2, host: 'localhost:27217'}]}) }
+        const s = rs.status();
+        quit(db.hello().isWritablePrimary && s.members.every(m => m.state === 1 || m.state === 2) ? 0 : 1)"
       interval: 2s
       timeout: 10s
-      retries: 30
+      retries: 60
