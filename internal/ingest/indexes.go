@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -24,7 +25,7 @@ type Index struct {
 	Unique    bool
 	Sparse    bool
 	Partial   bool
-	Collation bool
+	Collation string // CollationKey of its collation; "" for simple
 	Hidden    bool
 	TTL       bool // has expireAfterSeconds
 }
@@ -38,7 +39,7 @@ type indexSpec struct {
 	Sparse                  bool          `bson:"sparse"`
 	Hidden                  bool          `bson:"hidden"`
 	PartialFilterExpression bson.Raw      `bson:"partialFilterExpression"`
-	Collation               bson.Raw      `bson:"collation"`
+	Collation               bson.D        `bson:"collation"`
 	ExpireAfterSeconds      bson.RawValue `bson:"expireAfterSeconds"`
 }
 
@@ -49,10 +50,53 @@ func (s indexSpec) index() Index {
 		Unique:    s.Unique,
 		Sparse:    s.Sparse,
 		Partial:   s.PartialFilterExpression != nil,
-		Collation: s.Collation != nil,
+		Collation: CollationKey(s.Collation),
 		Hidden:    s.Hidden,
 		TTL:       s.ExpireAfterSeconds.Type != 0,
 	}
+}
+
+// collationDefaults are the collation fields listIndexes fills in when an
+// index is created without them.
+// https://www.mongodb.com/docs/manual/reference/collation/
+var collationDefaults = map[string]any{
+	"caseLevel": false, "caseFirst": "off", "strength": int64(3),
+	"numericOrdering": false, "alternate": "non-ignorable",
+	"maxVariable": "punct", "normalization": false, "backwards": false,
+}
+
+// CollationKey renders a collation document canonically, so the collation a
+// query names compares equal to the expanded one listIndexes returns: fields
+// at their default and "version" are dropped, numbers become integers and
+// fields are sorted. It returns "" for no collation or the simple one.
+//
+// ponytail: global defaults only; a few locales (e.g. fr_CA backwards=true)
+// have their own, so an explicit query collation for them will not match
+// their index. Add a per-locale table if that shows up.
+func CollationKey(d bson.D) string {
+	var out bson.D
+	for _, e := range d {
+		v := e.Value
+		switch n := v.(type) {
+		case int32:
+			v = int64(n)
+		case float64:
+			v = int64(n)
+		}
+		if e.Key == "version" || collationDefaults[e.Key] == v {
+			continue
+		}
+		out = append(out, bson.E{Key: e.Key, Value: v})
+	}
+	if len(out) == 0 || (len(out) == 1 && out[0].Key == "locale" && out[0].Value == "simple") {
+		return ""
+	}
+	slices.SortFunc(out, func(a, b bson.E) int { return strings.Compare(a.Key, b.Key) })
+	j, err := bson.MarshalExtJSON(out, false, false)
+	if err != nil {
+		return fmt.Sprint(out)
+	}
+	return string(j)
 }
 
 // Btree reports whether every key is an ascending/descending key.

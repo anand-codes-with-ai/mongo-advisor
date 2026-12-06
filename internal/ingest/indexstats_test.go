@@ -35,7 +35,7 @@ func TestIndexSpecFlags(t *testing.T) {
 		t.Fatal(err)
 	}
 	ix := s.index()
-	if !ix.TTL || !ix.Hidden || !ix.Partial || ix.Unique || ix.Collation || KeysString(ix.Keys) != "{ t: 1 }" {
+	if !ix.TTL || !ix.Hidden || !ix.Partial || ix.Unique || ix.Collation != "" || KeysString(ix.Keys) != "{ t: 1 }" {
 		t.Errorf("flags wrong: %+v", ix)
 	}
 
@@ -44,5 +44,26 @@ func TestIndexSpecFlags(t *testing.T) {
 	_ = bson.Unmarshal(raw, &plain)
 	if p := plain.index(); p.TTL || p.Hidden || p.Partial {
 		t.Errorf("plain index has flags: %+v", p)
+	}
+}
+
+func TestCollationKey(t *testing.T) {
+	// listIndexes returns every field; a query names only some.
+	expanded := bson.D{{Key: "locale", Value: "en"}, {Key: "caseLevel", Value: false}, {Key: "caseFirst", Value: "off"},
+		{Key: "strength", Value: int32(2)}, {Key: "numericOrdering", Value: false}, {Key: "alternate", Value: "non-ignorable"},
+		{Key: "maxVariable", Value: "punct"}, {Key: "normalization", Value: false}, {Key: "backwards", Value: false},
+		{Key: "version", Value: "57.1"}}
+	query := bson.D{{Key: "strength", Value: 2.0}, {Key: "locale", Value: "en"}}
+	want := `{"locale":"en","strength":2}`
+	if got := CollationKey(expanded); got != want {
+		t.Errorf("expanded: %s, want %s", got, want)
+	}
+	if got := CollationKey(query); got != want {
+		t.Errorf("query: %s, want %s", got, want)
+	}
+	for _, d := range []bson.D{nil, {{Key: "locale", Value: "simple"}}} {
+		if got := CollationKey(d); got != "" {
+			t.Errorf("%v: %q, want empty", d, got)
+		}
 	}
 }

@@ -100,6 +100,7 @@ func scan(args []string, stdout, stderr io.Writer) int {
 	fs.Var(&dbs, "db", "database whose system.profile to read (repeatable; default: all with profiling on)")
 	minWaste := fs.Int64("min-waste", analyze.DefaultOptions.MinWaste, "recommend for shapes averaging at least this many wasted reads per execution")
 	minWindow := fs.Duration("min-window", analyze.DefaultOptions.MinWindow, "with --uri: index usage observed for less than this on any member is 'not enough data', not unused")
+	maxShapes := fs.Int("max-shapes", 50000, "analyze at most this many distinct query shapes; operations of further new shapes are counted, not analyzed (0: no cap)")
 	format := fs.String("format", "markdown", "output format: markdown or json")
 	out := fs.String("out", "", "write report to FILE instead of stdout")
 	if err := fs.Parse(args); err != nil {
@@ -118,15 +119,15 @@ func scan(args []string, stdout, stderr io.Writer) int {
 	case len(dbs) > 0 && (*uri == "" || len(logs) > 0):
 		fmt.Fprintln(stderr, "--db only applies when reading system.profile (--uri without --log)")
 		return 2
-	case *minWaste < 0 || *minWindow < 0:
-		fmt.Fprintln(stderr, "--min-waste and --min-window must be >= 0")
+	case *minWaste < 0 || *minWindow < 0 || *maxShapes < 0:
+		fmt.Fprintln(stderr, "--min-waste, --min-window and --max-shapes must be >= 0")
 		return 2
 	case *format != "markdown" && *format != "json":
 		fmt.Fprintf(stderr, "invalid --format %q: want markdown or json\n", *format)
 		return 2
 	}
 
-	in, err := collect(*uri, logs, dbs, analyze.Options{MinWaste: *minWaste, MinWindow: *minWindow})
+	in, err := collect(*uri, logs, dbs, *maxShapes, analyze.Options{MinWaste: *minWaste, MinWindow: *minWindow})
 	if err != nil {
 		fmt.Fprintln(stderr, "scan:", err)
 		return 1
@@ -154,10 +155,10 @@ func scan(args []string, stdout, stderr io.Writer) int {
 
 // collect reads the workload, existing indexes and runs the analysis. With
 // logs, uri (if set) is only used to list indexes.
-func collect(uri string, logs, dbs []string, opts analyze.Options) (report.Input, error) {
+func collect(uri string, logs, dbs []string, maxShapes int, opts analyze.Options) (report.Input, error) {
 	ctx := context.Background()
 	in := report.Input{Options: opts}
-	var g shape.Grouper
+	g := shape.Grouper{Max: maxShapes}
 
 	var client *mongo.Client
 	if uri != "" {
@@ -185,7 +186,7 @@ func collect(uri string, logs, dbs []string, opts analyze.Options) (report.Input
 		}
 		in.Sources = append(in.Sources, "system.profile on the connected node")
 	}
-	in.Shapes = g.Shapes()
+	in.Shapes, in.Dropped = g.Shapes(), g.Dropped
 
 	inferred := analyze.InferIndexes(in.Shapes)
 	existing := inferred

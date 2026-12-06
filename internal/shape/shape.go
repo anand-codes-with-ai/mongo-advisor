@@ -46,6 +46,8 @@ type Shape struct {
 	Cmd         string    // "find" or "aggregate"
 	Preds       []Pred    // sorted by Path
 	Sort        []SortKey // in sort order
+	Collation   string    // ingest.CollationKey; "" for none
+	CountLike   bool      // returns a count or groups, not the matched documents
 	Unsupported string    // non-empty: why no index can be recommended
 	Stats
 }
@@ -66,12 +68,15 @@ type Stats struct {
 
 // Normalize returns the shape of op, without stats.
 func Normalize(op ingest.Op) Shape {
-	s := Shape{DB: op.DB, Coll: op.Coll, Cmd: op.Cmd}
+	s := Shape{DB: op.DB, Coll: op.Coll, Cmd: op.Cmd, Collation: op.Collation}
 	filter, sortD := op.Filter, op.Sort
 	if op.Cmd == "aggregate" {
 		var reason string
-		filter, sortD, reason = leadingMatchSort(op.Pipeline)
+		filter, sortD, s.CountLike, reason = leadingMatchSort(op.Pipeline)
 		s.Unsupported = reason
+	}
+	if op.Hint && s.Unsupported == "" {
+		s.Unsupported = "hint"
 	}
 	if s.Unsupported == "" {
 		preds := map[string]Class{}
@@ -94,7 +99,12 @@ func Normalize(op ingest.Op) Shape {
 // Grouper accumulates ops into shapes as they stream in. Memory grows with
 // the number of distinct shapes, not the number of ops.
 type Grouper struct {
-	byKey map[string]*Shape
+	// Max caps the number of shapes (0: no cap), so field names that embed
+	// ids (attrs.user_123) cannot grow memory without bound. Ops of new
+	// shapes past the cap are counted in Dropped, not analyzed.
+	Max     int
+	Dropped int64
+	byKey   map[string]*Shape
 }
 
 // Add normalizes op and adds its stats to its shape.
@@ -104,6 +114,10 @@ func (g *Grouper) Add(op ingest.Op) {
 	}
 	n := Normalize(op)
 	s, ok := g.byKey[n.Key]
+	if !ok && g.Max > 0 && len(g.byKey) >= g.Max {
+		g.Dropped++
+		return
+	}
 	if !ok {
 		n.Plans = map[string]int64{}
 		n.QueryHashes = map[string]int64{}
@@ -165,8 +179,9 @@ func (s *Shape) add(op ingest.Op) {
 }
 
 // leadingMatchSort merges the $match stages at the start of a pipeline and the
-// $sort right after them.
-func leadingMatchSort(pipeline bson.A) (filter, sortD bson.D, unsupported string) {
+// $sort right after them. countLike reports a $group or $count next, as in
+// countDocuments: the pipeline returns counts, not the matched documents.
+func leadingMatchSort(pipeline bson.A) (filter, sortD bson.D, countLike bool, unsupported string) {
 	i := 0
 	for ; i < len(pipeline); i++ {
 		stage, ok := pipeline[i].(bson.D)
@@ -175,19 +190,30 @@ func leadingMatchSort(pipeline bson.A) (filter, sortD bson.D, unsupported string
 		}
 		m, ok := stage[0].Value.(bson.D)
 		if !ok {
-			return nil, nil, "malformed $match"
+			return nil, nil, false, "malformed $match"
 		}
 		filter = append(filter, m...)
 	}
 	if i == 0 {
-		return nil, nil, "pipeline does not start with $match"
+		return nil, nil, false, "pipeline does not start with $match"
 	}
-	if i < len(pipeline) {
-		if stage, ok := pipeline[i].(bson.D); ok && len(stage) == 1 && stage[0].Key == "$sort" {
-			sortD, _ = stage[0].Value.(bson.D)
+	next := func() string {
+		if i < len(pipeline) {
+			if stage, ok := pipeline[i].(bson.D); ok && len(stage) == 1 {
+				return stage[0].Key
+			}
 		}
+		return ""
 	}
-	return filter, sortD, ""
+	if next() == "$sort" {
+		sortD, _ = pipeline[i].(bson.D)[0].Value.(bson.D)
+		i++
+	}
+	switch next() {
+	case "$group", "$count":
+		countLike = true
+	}
+	return filter, sortD, countLike, ""
 }
 
 // collect adds each field's predicate class to preds. A non-empty result is
@@ -228,7 +254,7 @@ func collect(filter bson.D, preds map[string]Class) string {
 func classify(v any) Class {
 	switch v := v.(type) {
 	case bson.Regex:
-		return Other
+		return regexClass(v.Pattern, v.Options)
 	case bson.D:
 		if len(v) == 0 || !strings.HasPrefix(v[0].Key, "$") {
 			return Eq
@@ -243,6 +269,14 @@ func classify(v any) Class {
 				c = In
 			case "$gt", "$gte", "$lt", "$lte":
 				c = Range
+			case "$regex":
+				switch r := e.Value.(type) {
+				case bson.Regex:
+					c = regexClass(r.Pattern, r.Options)
+				case string:
+					opts, _ := lookup(v, "$options").(string)
+					c = regexClass(r, opts)
+				}
 			}
 			if rank[c] > rank[best] {
 				best = c
@@ -251,6 +285,29 @@ func classify(v any) Class {
 		return best
 	}
 	return Eq
+}
+
+// regexClass is Range for a prefix regex such as /^abc/: MongoDB scans only
+// the matching index range. A case-insensitive or multiline regex, or one not
+// anchored at the start, may match anywhere: Other.
+// https://www.mongodb.com/docs/manual/reference/operator/query/regex/#index-use
+func regexClass(pattern, options string) Class {
+	if strings.ContainsAny(options, "im") {
+		return Other
+	}
+	if strings.HasPrefix(pattern, "^") || strings.HasPrefix(pattern, `\A`) {
+		return Range
+	}
+	return Other
+}
+
+func lookup(d bson.D, key string) any {
+	for _, e := range d {
+		if e.Key == key {
+			return e.Value
+		}
+	}
+	return nil
 }
 
 func sortKeys(d bson.D) ([]SortKey, string) {
@@ -306,6 +363,12 @@ func key(s Shape) string {
 			fmt.Fprintf(&b, "%s:%d", k.Path, k.Dir)
 		}
 		b.WriteByte('}')
+	}
+	if s.Collation != "" {
+		fmt.Fprintf(&b, " collation%s", s.Collation)
+	}
+	if s.CountLike {
+		b.WriteString(" count")
 	}
 	return b.String()
 }

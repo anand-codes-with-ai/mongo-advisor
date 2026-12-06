@@ -131,11 +131,17 @@ func resolveConflicts(f IndexFindings) ([]RedundantIndex, []KeptIndex) {
 // collection (same or all-reversed directions), existing indexes first, then
 // pending recommendations.
 func redundant(a ingest.IndexUsage, coll []ingest.IndexUsage, recs []Recommendation) (RedundantIndex, bool) {
-	if isID(a.Index) || a.Unique || a.TTL || a.Partial || a.Collation || a.Hidden || !a.Btree() {
+	if isID(a.Index) || a.Unique || a.TTL || a.Partial || a.Hidden || !a.Btree() {
 		return RedundantIndex{}, false
 	}
+	def := ""
 	for _, b := range coll {
-		if b.Name == a.Name || !b.Btree() || b.Hidden || b.Partial || b.Collation || (b.Sparse && !a.Sparse) {
+		if isID(b.Index) {
+			def = b.Collation
+		}
+	}
+	for _, b := range coll {
+		if b.Name == a.Name || !b.Btree() || b.Hidden || b.Partial || b.Collation != a.Collation || (b.Sparse && !a.Sparse) {
 			continue
 		}
 		if isPrefix(a.Keys, b.Keys) {
@@ -143,7 +149,11 @@ func redundant(a ingest.IndexUsage, coll []ingest.IndexUsage, recs []Recommendat
 		}
 	}
 	for i, r := range recs {
-		if r.DB == a.DB && r.Coll == a.Coll && isPrefix(a.Keys, r.Keys) {
+		rc := r.Collation
+		if rc == "" {
+			rc = def
+		}
+		if r.DB == a.DB && r.Coll == a.Coll && rc == a.Collation && isPrefix(a.Keys, r.Keys) {
 			return RedundantIndex{DB: a.DB, Coll: a.Coll, Index: a.Index,
 				CoveredBy: ingest.Index{Keys: r.Keys}, ByRecommendation: i + 1}, true
 		}

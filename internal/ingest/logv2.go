@@ -42,6 +42,7 @@ type logAttr struct {
 	QueryHash          string        `bson:"queryHash"`
 	PlanCacheShapeHash string        `bson:"planCacheShapeHash"`
 	ErrCode            int           `bson:"errCode"`
+	ResolvedViews      bson.RawValue `bson:"resolvedViews"` // set for views and time-series collections
 }
 
 // OpenLog opens a log file, transparently decompressing names ending in .gz.
@@ -172,6 +173,10 @@ func parseSlowQuery(line []byte, st *Stats) (Op, bool) {
 	}
 	if a.ErrCode != 0 {
 		st.skip("failed operation")
+		return Op{}, false
+	}
+	if a.ResolvedViews.Type != 0 {
+		st.skip(viewReason)
 		return Op{}, false
 	}
 	cmd, ok := a.Command.DocumentOK()

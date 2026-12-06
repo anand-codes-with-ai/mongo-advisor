@@ -6,14 +6,16 @@
     ],
     "index_source": "inferred from query plans in the log (only indexes some query used)",
     "first_seen": "2026-11-29T06:29:42.029Z",
-    "last_seen": "2026-11-29T06:29:50.692Z",
-    "operations": 11,
-    "records": 14,
-    "shapes": 9,
+    "last_seen": "2026-12-06T11:39:46.423Z",
+    "operations": 17,
+    "records": 22,
+    "shapes": 15,
+    "not_analyzed_over_max_shapes": 0,
     "skipped": {
       "internal namespace": 1,
       "truncated command": 1,
-      "unsupported command insert": 1
+      "unsupported command insert": 1,
+      "view or time-series collection": 2
     },
     "profilers": [],
     "options": {
@@ -156,6 +158,91 @@
       ],
       "notes": [],
       "create_command": "db.getSiblingDB(\"advisor_test\").getCollection(\"orders\").createIndex({ \"status\": 1, \"createdAt\": -1, \"total\": 1 })"
+    },
+    {
+      "rank": 5,
+      "db": "m6",
+      "collection": "items",
+      "keys": [
+        {
+          "field": "a",
+          "direction": 1
+        }
+      ],
+      "impact": 2000,
+      "executions": 1,
+      "examined": 2000,
+      "returned": 1,
+      "reasons": [
+        "COLLSCAN",
+        "count reads documents, not just index keys"
+      ],
+      "current_plans": [
+        "COLLSCAN"
+      ],
+      "shapes": [
+        "m6.items aggregate {a:eq} count"
+      ],
+      "notes": [],
+      "create_command": "db.getSiblingDB(\"m6\").getCollection(\"items\").createIndex({ \"a\": 1 })"
+    },
+    {
+      "rank": 6,
+      "db": "m6",
+      "collection": "items",
+      "keys": [
+        {
+          "field": "s",
+          "direction": 1
+        }
+      ],
+      "collation": {
+        "locale": "en",
+        "strength": 2
+      },
+      "impact": 1999,
+      "executions": 1,
+      "examined": 2000,
+      "returned": 1,
+      "reasons": [
+        "COLLSCAN",
+        "examined 10x+ returned"
+      ],
+      "current_plans": [
+        "COLLSCAN"
+      ],
+      "shapes": [
+        "m6.items find {s:eq} collation{\"locale\":\"en\",\"strength\":2}"
+      ],
+      "notes": [],
+      "create_command": "db.getSiblingDB(\"m6\").getCollection(\"items\").createIndex({ \"s\": 1 }, { name: \"s_1_en_strength_2\", collation: {\"locale\":\"en\",\"strength\":2} })"
+    },
+    {
+      "rank": 7,
+      "db": "m6",
+      "collection": "names",
+      "keys": [
+        {
+          "field": "name",
+          "direction": 1
+        }
+      ],
+      "impact": 1999,
+      "executions": 1,
+      "examined": 2000,
+      "returned": 1,
+      "reasons": [
+        "COLLSCAN",
+        "examined 10x+ returned"
+      ],
+      "current_plans": [
+        "COLLSCAN"
+      ],
+      "shapes": [
+        "m6.names find {name:eq}"
+      ],
+      "notes": [],
+      "create_command": "db.getSiblingDB(\"m6\").getCollection(\"names\").createIndex({ \"name\": 1 })"
     }
   ],
   "already_indexed": [],
@@ -164,9 +251,14 @@
       "shape": "advisor_test.orders find unsupported($or)",
       "executions": 1,
       "wasted_reads": 15
+    },
+    {
+      "shape": "m6.items find unsupported(hint)",
+      "executions": 1,
+      "wasted_reads": 903
     }
   ],
-  "efficient_shapes": 2,
+  "efficient_shapes": 4,
   "index_review": null,
   "index_review_skipped": "needs --uri (listIndexes and $indexStats on every member)."
 }

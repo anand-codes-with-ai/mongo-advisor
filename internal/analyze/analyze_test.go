@@ -137,6 +137,61 @@ func TestAnalyzeThresholdAndExisting(t *testing.T) {
 	}
 }
 
+func TestCountWaste(t *testing.T) {
+	s := shape.Normalize(ingest.Op{DB: "db", Coll: "c", Cmd: "aggregate",
+		Pipeline: bson.A{d("$match", d("a", 1)), d("$group", d("_id", 1))}})
+	// COUNT_SCAN with the right index: keys only, one result.
+	s.Count, s.KeysExamined, s.DocsExamined, s.NReturned = 1, 5000, 0, 1
+	if w := Waste(s); w != 0 {
+		t.Errorf("covered count waste = %d, want 0", w)
+	}
+	s.KeysExamined, s.DocsExamined = 0, 5000
+	if w := Waste(s); w != 5000 {
+		t.Errorf("collscan count waste = %d, want 5000", w)
+	}
+	if r := reasons(s); !slices.Contains(r, countReason) {
+		t.Errorf("reasons %q lack %q", r, countReason)
+	}
+}
+
+func TestCollation(t *testing.T) {
+	fr := `{"locale":"fr"}`
+	plain := sh(d("a", 1), nil, 1, 1000, 1)
+	collated := plain
+	collated.Collation = fr
+	idx := func(c string) []ingest.Index {
+		return []ingest.Index{{Name: "_id_", Keys: keys(t, "_id: 1"), Collation: c}, {Name: "a_1", Keys: keys(t, "a: 1"), Collation: c}}
+	}
+	frIndex := []ingest.Index{{Name: "_id_", Keys: keys(t, "_id: 1")}, {Name: "a_1", Keys: keys(t, "a: 1"), Collation: fr}}
+	tests := []struct {
+		name     string
+		s        shape.Shape
+		existing []ingest.Index
+		served   bool
+	}{
+		{"simple query, simple index", plain, idx(""), true},
+		{"simple query, collection default fr", plain, idx(fr), true},
+		{"fr query, fr collection", collated, idx(fr), true},
+		{"fr query, simple index", collated, idx(""), false},
+		{"simple query, only the a index is fr", plain, frIndex, false},
+		{"fr query, fr index on simple collection", collated, frIndex, true},
+	}
+	for _, tt := range tests {
+		res := Analyze([]shape.Shape{tt.s}, map[string][]ingest.Index{"db.c": tt.existing}, DefaultOptions)
+		if got := len(res.AlreadyIndexed) == 1; got != tt.served {
+			t.Errorf("%s: served %v, want %v", tt.name, got, tt.served)
+		}
+		if !tt.served && (len(res.Recommendations) != 1 || res.Recommendations[0].Collation != tt.s.Collation) {
+			t.Errorf("%s: recommendations %+v", tt.name, res.Recommendations)
+		}
+	}
+	// The same keys with and without collation are two indexes, never merged.
+	res := Analyze([]shape.Shape{plain, collated}, nil, DefaultOptions)
+	if len(res.Recommendations) != 2 {
+		t.Errorf("got %d recommendations, want 2", len(res.Recommendations))
+	}
+}
+
 func TestMerge(t *testing.T) {
 	shapes := []shape.Shape{
 		sh(d("a", 1), nil, 1, 1000, 0),
@@ -177,14 +232,17 @@ func TestAnalyzeFixture(t *testing.T) {
 	res := Analyze(shapes, InferIndexes(shapes), DefaultOptions)
 
 	want := []string{
-		"advisor_test.orders { customerId: 1, status: 1 }",           // A + D
-		"advisor_test.orders { region: 1, createdAt: 1 }",            // C + G_getmore
-		"advisor_test.orders { region: 1, status: 1, total: -1 }",    // E
-		"advisor_test.orders { status: 1, createdAt: -1, total: 1 }", // B
+		"advisor_test.orders { customerId: 1, status: 1 } ",           // A + D
+		"advisor_test.orders { region: 1, createdAt: 1 } ",            // C + G_getmore
+		"advisor_test.orders { region: 1, status: 1, total: -1 } ",    // E
+		"advisor_test.orders { status: 1, createdAt: -1, total: 1 } ", // B
+		"m6.items { a: 1 } ",                             // K_count: 2000 docs read
+		`m6.items { s: 1 } {"locale":"en","strength":2}`, // L_query_collation
+		"m6.names { name: 1 } ",                          // L_collection_collation
 	}
 	var got []string
 	for _, r := range res.Recommendations {
-		got = append(got, r.DB+"."+r.Coll+" "+ingest.KeysString(r.Keys))
+		got = append(got, r.DB+"."+r.Coll+" "+ingest.KeysString(r.Keys)+" "+r.Collation)
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("recommendations:\n got %q\nwant %q", got, want)
@@ -192,8 +250,30 @@ func TestAnalyzeFixture(t *testing.T) {
 	if res.Recommendations[0].Impact != (200000-25)+(40105-6) {
 		t.Errorf("A+D impact = %d", res.Recommendations[0].Impact)
 	}
-	if len(res.Unsupported) != 1 || res.Efficient != 2 || len(res.AlreadyIndexed) != 0 {
-		t.Errorf("unsupported %d efficient %d alreadyIndexed %d, want 1, 2, 0",
+	// Unsupported: U_or, I_hint. Efficient adds both R_regex (89 wasted each).
+	if len(res.Unsupported) != 2 || res.Efficient != 4 || len(res.AlreadyIndexed) != 0 {
+		t.Errorf("unsupported %d efficient %d alreadyIndexed %d, want 2, 4, 0",
 			len(res.Unsupported), res.Efficient, len(res.AlreadyIndexed))
+	}
+}
+
+func TestInferIndexesCollation(t *testing.T) {
+	s := sh(d("a", 1), nil, 1, 1000, 1)
+	s.Collation = `{"locale":"fr"}`
+	s.Plans = map[string]int64{"IXSCAN { a: 1 }": 1}
+	res := Analyze([]shape.Shape{s}, InferIndexes([]shape.Shape{s}), DefaultOptions)
+	if len(res.AlreadyIndexed) != 1 || len(res.Recommendations) != 0 {
+		t.Errorf("collated query on the index it used: %+v", res)
+	}
+}
+
+func TestIndexName(t *testing.T) {
+	r := Recommendation{Keys: keys(t, "username: 1, createdAt: -1")}
+	if got := IndexName(r); got != "username_1_createdAt_-1" {
+		t.Errorf("plain: %s", got)
+	}
+	r.Collation = `{"locale":"en","strength":2}`
+	if got := IndexName(r); got != "username_1_createdAt_-1_en_strength_2" {
+		t.Errorf("collated: %s", got)
 	}
 }

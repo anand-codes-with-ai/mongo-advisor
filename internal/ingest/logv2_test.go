@@ -31,9 +31,13 @@ func TestReadLogFixtures(t *testing.T) {
 	for _, v := range versions {
 		t.Run(v, func(t *testing.T) {
 			ops, st := readFixture(t, v)
-			// 6 workload scenarios + X_ejson + U_or + G_getmore find and 2 getMores.
-			if len(ops) != 11 || st.Used != 11 {
-				t.Fatalf("got %d ops (Used %d), want 11; skipped %v", len(ops), st.Used, st.Skipped)
+			// 6 workload scenarios + X_ejson + U_or + G_getmore find and 2 getMores,
+			// + 2 collation, 2 regex, hint and count (V_view, S_timeseries skipped).
+			if len(ops) != 17 || st.Used != 17 {
+				t.Fatalf("got %d ops (Used %d), want 17; skipped %v", len(ops), st.Used, st.Skipped)
+			}
+			if st.Skipped["view or time-series collection"] != 2 {
+				t.Errorf("view skipped = %d, want 2", st.Skipped["view or time-series collection"])
 			}
 			if st.Skipped["truncated command"] != 1 {
 				t.Errorf("truncated skipped = %d, want 1", st.Skipped["truncated command"])
@@ -45,9 +49,15 @@ func TestReadLogFixtures(t *testing.T) {
 				t.Error("admin namespace line was not skipped")
 			}
 
-			var getMores int
+			var getMores, hints, collations int
 			for _, op := range ops {
-				if op.Source != "log" || op.DB != "advisor_test" || op.Time.IsZero() || op.QueryHash == "" {
+				if op.Hint {
+					hints++
+				}
+				if op.Collation == `{"locale":"en","strength":2}` {
+					collations++
+				}
+				if op.Source != "log" || (op.DB != "advisor_test" && op.DB != "m6") || op.Time.IsZero() || op.QueryHash == "" {
 					t.Errorf("incomplete op: %+v", op)
 				}
 				if op.GetMore {
@@ -56,6 +66,9 @@ func TestReadLogFixtures(t *testing.T) {
 						t.Errorf("getMore did not take originatingCommand: %+v", op)
 					}
 				}
+			}
+			if hints != 1 || collations != 1 {
+				t.Errorf("hint ops %d, collation ops %d, want 1 and 1", hints, collations)
 			}
 			if getMores != 2 {
 				t.Errorf("getMores = %d, want 2", getMores)
@@ -97,7 +110,7 @@ func TestOpenLogGzip(t *testing.T) {
 	var st Stats
 	var ops []Op
 	err = ReadLog(f, &st, func(op Op) { ops = append(ops, op) })
-	if err != nil || len(ops) != 11 {
+	if err != nil || len(ops) != 17 {
 		t.Fatalf("gzip: %d ops, err %v", len(ops), err)
 	}
 }
