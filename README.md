@@ -31,6 +31,9 @@ go install github.com/anand-codes-with-ai/mongo-advisor/cmd/mongo-advisor@latest
 ## Quick start
 
 ```sh
+# Check the connection, permissions, profiler and log location first
+mongo-advisor doctor --uri 'mongodb://advisor:...@db1,db2,db3/?replicaSet=rs0'
+
 # Offline: analyze slow-query logs. A file, a directory (all its files), a
 # glob or - for stdin; rotated and gzip files are fine.
 mongo-advisor scan --log /var/log/mongodb/
@@ -68,6 +71,7 @@ analysis window you can lower the threshold, for example
 |---|---|---|
 | `--log PATH` | | logv2 file, directory, glob or `-` (stdin); gzip ok; repeatable |
 | `--uri URI` | `$MONGODB_URI` | connection: reads `system.profile` (without `--log`), lists indexes, reviews index usage |
+| `--member NAME=ADDR` | | dial replica set member NAME (as the set config names it) at ADDR, for names only the cluster resolves; repeatable |
 | `--since T`, `--until T` | | only operations in this window: RFC 3339 time or a duration ago (`24h`) |
 | `--db NAME` | all with profiling on | databases to read, repeatable (with `--uri` alone) |
 | `--min-waste N` | 100 | recommend only for queries averaging at least N wasted reads per execution (or any in-memory sort) |
@@ -182,6 +186,31 @@ log took 15 s).
   TTL indexes (TTL deletes are not counted as use), or indexes still building.
 - Never suggests dropping both an index and the index that would replace it.
 
+## doctor
+
+`mongo-advisor doctor --uri URI` checks, without changing anything:
+
+- the connection, server version and topology (mongos is refused);
+- every data-bearing member: reachable, and where its log file is (for `--log`);
+- the permissions `scan` needs (`listDatabases`, `$indexStats`);
+- the profiler level of each database, with the command to turn it on.
+
+Each failed check prints its fix. Exit 1 if a check failed.
+
+**Replica sets in Docker or Kubernetes** often advertise member names that only
+the cluster resolves. Connect to one reachable node with
+`?directConnection=true`, and map each member to an address you can reach:
+
+```sh
+mongo-advisor scan --uri 'mongodb://advisor:...@localhost:27017/?directConnection=true' \
+  --member mongo-0.mongo:27017=localhost:27017 \
+  --member mongo-1.mongo:27017=localhost:27018 \
+  --member mongo-2.mongo:27017=localhost:27019
+```
+
+An unreachable member is never skipped silently: the index review is marked
+incomplete and nothing is called unused.
+
 ## Permissions
 
 Read-only. With `--uri`, a user with these built-in roles is enough:
@@ -194,10 +223,12 @@ db.getSiblingDB("admin").createUser({
 })
 ```
 
-`clusterMonitor` covers `replSetGetStatus`, `$indexStats` and reading
-`system.profile`. `readAnyDatabase` covers listing collections and indexes. If
-the profiling level cannot be read, the report says so and still reads the
-profile.
+`clusterMonitor` covers `replSetGetStatus`, `$indexStats`, reading
+`system.profile` and its level, and `getCmdLineOpts` (the log path `doctor`
+shows). `readAnyDatabase` covers listing databases, collections and indexes.
+A user with only `read` on a database cannot read its `system.profile` or
+`$indexStats`; `doctor` reports that with the fix. If the profiling level
+cannot be read, `scan` says so and still reads the profile.
 
 ## Limits
 

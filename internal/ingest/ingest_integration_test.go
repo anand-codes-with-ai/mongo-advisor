@@ -64,13 +64,21 @@ func TestLogAndProfileAgree(t *testing.T) {
 	}
 
 	want := map[string]int64{
-		"advisor_test.orders aggregate {region:eq,status:eq} sort{total:-1}":  50, // E
-		"advisor_test.orders find {customerId:eq,status:eq}":                  50, // D
-		"advisor_test.orders find {customerId:eq}":                            50, // A
-		"advisor_test.orders find {region:eq} sort{createdAt:1}":              50, // C
-		"advisor_test.orders find {status:eq,total:range} sort{createdAt:-1}": 50, // B
-		"advisor_test.users find {email:eq}":                                  50, // H
-		"advisor_test.users find {username:eq}":                               50, // H
+		"advisor_test.orders aggregate {region:eq,status:eq} sort{total:-1}":          50, // E
+		"advisor_test.orders aggregate {customerId:eq} count":                         50, // I_count
+		"advisor_test.orders find {customerId:eq,status:eq}":                          50, // D
+		"advisor_test.orders find {customerId:eq}":                                    50, // A
+		"advisor_test.orders find {region:eq} sort{createdAt:1}":                      50, // C
+		"advisor_test.orders find {status:eq,total:range} sort{createdAt:-1}":         50, // B
+		"advisor_test.orders find {} or[{createdAt:range,region:eq}|{customerId:eq}]": 50, // P_or
+		"advisor_test.users find {email:eq}":                                          50, // H
+		"advisor_test.users find {username:eq}":                                       50, // H
+		`advisor_test.users find {username:eq} collation{"locale":"en","strength":2}`: 50, // J_collation
+		"advisor_test.events update {deviceId:eq}":                                    50, // K_update
+		"advisor_test.events delete {deviceId:eq,kind:eq}":                            50, // L_delete
+		"advisor_test.events findAndModify {deviceId:eq} sort{ts:-1}":                 50, // M_find_and_modify
+		"advisor_test.events count {kind:eq}":                                         50, // N_count
+		"advisor_test.events distinct {kind:eq} key{deviceId}":                        50, // O_distinct
 	}
 	for source, g := range map[string]*shape.Grouper{"profile": &fromProfile, "log": &fromLog} {
 		got := map[string]int64{}
@@ -138,7 +146,7 @@ func TestIndexStatsPerMember(t *testing.T) {
 		t.Helper()
 		// Wait until every member has replicated the index.
 		for range 50 {
-			st, err := ingest.ReadIndexStats(ctx, uri, client, []string{workload.DB})
+			st, err := ingest.ReadIndexStats(ctx, uri, client, []string{workload.DB}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

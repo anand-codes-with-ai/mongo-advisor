@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,7 +15,7 @@ import (
 )
 
 // ErrSharded is returned when the URI points at mongos.
-var ErrSharded = errors.New("sharded clusters (mongos) are not supported in v0.1")
+var ErrSharded = errors.New("sharded clusters (mongos) are not supported")
 
 // Member is one data-bearing node whose index usage must be read.
 type Member struct {
@@ -100,11 +101,37 @@ func Members(ctx context.Context, client *mongo.Client) ([]Member, error) {
 	return out, nil
 }
 
+// DialMember connects directly to one member, reusing uri's credentials and
+// TLS settings. Members are dialed by the name the replica set config gives
+// them; remap maps such a name to an address reachable from here (Docker and
+// Kubernetes members often advertise internal hostnames).
+func DialMember(uri, host string, remap map[string]string) (*mongo.Client, error) {
+	addr := host
+	if a, ok := remap[host]; ok {
+		addr = a
+	}
+	return mongo.Connect(options.Client().ApplyURI(uri).SetHosts([]string{addr}).SetDirect(true).
+		SetServerSelectionTimeout(10 * time.Second))
+}
+
+// Unreachable reports whether err means the server could not be reached.
+func Unreachable(err error) bool {
+	return mongo.IsNetworkError(err) || mongo.IsTimeout(err) || strings.Contains(err.Error(), "server selection error")
+}
+
+// MemberHint explains a member connection failure.
+func MemberHint(host string, remap map[string]string, err error) string {
+	if a, ok := remap[host]; ok {
+		return fmt.Sprintf("%v (dialed %s via --member)", err, a)
+	}
+	return fmt.Sprintf("%v; if %s is a name only the cluster resolves (Docker, Kubernetes), map it with --member %s=<reachable host:port>", err, host, host)
+}
+
 // ReadIndexStats runs $indexStats on every collection of dbs (or of every user
 // database) on every member. uri is reused for the per-member connections, so
 // they keep its credentials and TLS settings. A member that fails is recorded
 // in its Err; other errors are returned.
-func ReadIndexStats(ctx context.Context, uri string, client *mongo.Client, dbs []string) (IndexStats, error) {
+func ReadIndexStats(ctx context.Context, uri string, client *mongo.Client, dbs []string, remap map[string]string) (IndexStats, error) {
 	members, err := Members(ctx, client)
 	if err != nil {
 		return IndexStats{}, err
@@ -127,17 +154,26 @@ func ReadIndexStats(ctx context.Context, uri string, client *mongo.Client, dbs [
 			c := client
 			if m.Host != "" {
 				var err error
-				c, err = mongo.Connect(options.Client().ApplyURI(uri).SetHosts([]string{m.Host}).SetDirect(true))
-				if err != nil {
-					m.Err = err.Error()
+				if c, err = DialMember(uri, m.Host, remap); err != nil {
+					m.Err = MemberHint(m.Host, remap, err)
 					return
 				}
 				defer func() { _ = c.Disconnect(context.Background()) }()
+				// Connecting is lazy: ping, so an unreachable member counts even
+				// when there are no collections to read.
+				if err := c.Ping(ctx, nil); err != nil {
+					m.Err = MemberHint(m.Host, remap, err)
+					return
+				}
 			}
 			for _, ns := range colls {
 				rows, err := indexStatsOf(ctx, c, ns[0], ns[1])
 				if err != nil {
-					m.Err = err.Error()
+					if m.Host != "" && Unreachable(err) {
+						m.Err = MemberHint(m.Host, remap, err)
+					} else {
+						m.Err = err.Error()
+					}
 					return
 				}
 				mu.Lock()
