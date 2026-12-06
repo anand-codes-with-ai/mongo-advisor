@@ -56,8 +56,12 @@ func TestRecommendationsFixWorkload(t *testing.T) {
 		"orders { region: 1, status: 1, total: -1 } ",        // E
 		"orders { status: 1, createdAt: -1, total: 1 } ",     // B
 		`users { username: 1 } {"locale":"en","strength":2}`, // J_collation
+		"events { deviceId: 1, kind: 1 } ",                   // L_delete + K_update
+		"events { deviceId: 1, ts: -1 } ",                    // M_find_and_modify
+		"events { kind: 1, deviceId: 1 } ",                   // O_distinct + N_count
 	}
 	slices.Sort(got)
+	slices.Sort(want)
 	if !slices.Equal(got, want) {
 		t.Fatalf("recommendations:\n got %q\nwant %q", got, want)
 	}

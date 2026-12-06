@@ -44,15 +44,17 @@ func Markdown(w io.Writer, in Input) error {
 	if len(r.Recommendations) == 0 {
 		b.WriteString("None.\n\n")
 	} else {
-		b.WriteString("| # | Collection | Index | Impact (wasted reads) | Executions | Examined per returned | Why | Current plan |\n")
+		b.WriteString("| # | Collection | Index | Impact (wasted reads) | Executions | Examined per result | Why | Current plan |\n")
 		b.WriteString("|---|---|---|---:|---:|---:|---|---|\n")
 		for i, rec := range r.Recommendations {
 			fmt.Fprintf(b, "| %d | `%s.%s` | `%s` | %d | %d | %d | %s | %s |\n", i+1, rec.DB, rec.Coll,
 				recIndex(rec), rec.Impact, rec.Executions, rec.Examined/max(rec.Returned, 1),
 				strings.Join(rec.Reasons, ", "), code(rec.Plans))
 		}
-		b.WriteString("\nImpact is the reads beyond what the queries returned, summed over the\n" +
-			"executions seen. It is a ranking, not a guaranteed saving.\n\n")
+		b.WriteString("\nImpact is the reads beyond what the operations needed, summed over the\n" +
+			"executions seen: beyond the documents returned (find, aggregate), matched\n" +
+			"(update) or deleted (delete). A count or distinct needs no document reads\n" +
+			"at all with the right index. Impact is a ranking, not a guaranteed saving.\n\n")
 		for i, rec := range r.Recommendations {
 			fmt.Fprintf(b, "**%d.** `%s.%s` `%s` serves:\n\n", i+1, rec.DB, rec.Coll, recIndex(rec))
 			for _, s := range rec.Shapes {
@@ -130,6 +132,9 @@ func writeInput(b *strings.Builder, in Input) {
 	for _, r := range reasons {
 		fmt.Fprintf(b, "  - skipped %d: %s\n", in.Stats.Skipped[r], r)
 	}
+	if n := inserts(in.Stats); n > 0 {
+		fmt.Fprintf(b, "- %d insert commands, counted as write load only\n", n)
+	}
 	if in.Dropped > 0 {
 		fmt.Fprintf(b, "  - not analyzed %d: new query shapes past the --max-shapes cap\n", in.Dropped)
 	}
@@ -160,6 +165,14 @@ func window(shapes []shape.Shape) (first, last time.Time) {
 		}
 	}
 	return first, last
+}
+
+func inserts(st ingest.Stats) int {
+	n := 0
+	for _, c := range st.Inserts {
+		n += c
+	}
+	return n
 }
 
 // recIndex renders a recommended index with its collation, if any.

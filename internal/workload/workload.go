@@ -9,6 +9,7 @@ package workload
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"time"
@@ -23,6 +24,9 @@ const (
 	numOrders   = 200_000
 	numUsers    = 20_000
 	numCustomer = 10_000
+	numEvents   = 50_000
+	numDevices  = 5_000
+	numKinds    = 50
 	runsEach    = 50
 	profileSize = 64 << 20 // default system.profile is 1MB; the workload overflows it
 )
@@ -115,6 +119,54 @@ var Scenarios = []Scenario{
 		},
 	},
 	{
+		Name:   "K_update",
+		Expect: "events: updateMany by deviceId, COLLSCAN; served by {deviceId: 1, kind: 1} (from L)",
+		run: func(ctx context.Context, db *mongo.Database, r *rand.Rand) error {
+			_, err := db.Collection("events").UpdateMany(ctx, bson.D{{Key: "deviceId", Value: r.IntN(numDevices)}},
+				bson.D{{Key: "$inc", Value: bson.D{{Key: "seen", Value: 1}}}}, options.UpdateMany().SetComment("K_update"))
+			return err
+		},
+	},
+	{
+		Name:   "L_delete",
+		Expect: "events: deleteMany by deviceId and kind, COLLSCAN; create {deviceId: 1, kind: 1}",
+		run: func(ctx context.Context, db *mongo.Database, r *rand.Rand) error {
+			n := r.IntN(numDevices)
+			_, err := db.Collection("events").DeleteMany(ctx,
+				bson.D{{Key: "deviceId", Value: n}, {Key: "kind", Value: kind(n)}}, options.DeleteMany().SetComment("L_delete"))
+			return err
+		},
+	},
+	{
+		Name:   "M_find_and_modify",
+		Expect: "events: findOneAndUpdate by deviceId, newest first, in-memory sort; create {deviceId: 1, ts: -1}",
+		run: func(ctx context.Context, db *mongo.Database, r *rand.Rand) error {
+			err := db.Collection("events").FindOneAndUpdate(ctx, bson.D{{Key: "deviceId", Value: r.IntN(numDevices)}},
+				bson.D{{Key: "$set", Value: bson.D{{Key: "claimed", Value: true}}}},
+				options.FindOneAndUpdate().SetSort(bson.D{{Key: "ts", Value: -1}}).SetComment("M_find_and_modify")).Err()
+			if errors.Is(err, mongo.ErrNoDocuments) {
+				return nil // L_delete removed them
+			}
+			return err
+		},
+	},
+	{
+		Name:   "N_count",
+		Expect: "events: count command by kind, COLLSCAN; served by {kind: 1, deviceId: 1} (from O) as a COUNT_SCAN",
+		run: func(ctx context.Context, db *mongo.Database, r *rand.Rand) error {
+			return db.RunCommand(ctx, bson.D{{Key: "count", Value: "events"},
+				{Key: "query", Value: bson.D{{Key: "kind", Value: kind(r.IntN(numKinds))}}}, {Key: "comment", Value: "N_count"}}).Err()
+		},
+	},
+	{
+		Name:   "O_distinct",
+		Expect: "events: distinct deviceId by kind, COLLSCAN; create {kind: 1, deviceId: 1} (distinct key last: no document reads)",
+		run: func(ctx context.Context, db *mongo.Database, r *rand.Rand) error {
+			return db.Collection("events").Distinct(ctx, "deviceId", bson.D{{Key: "kind", Value: kind(r.IntN(numKinds))}},
+				options.Distinct().SetComment("O_distinct")).Err()
+		},
+	},
+	{
 		Name:   "H_well_indexed",
 		Expect: "users: no recommendation (negative control)",
 		run: func(ctx context.Context, db *mongo.Database, r *rand.Rand) error {
@@ -168,6 +220,16 @@ func Seed(ctx context.Context, client *mongo.Client) error {
 			{Key: "username", Value: fmt.Sprintf("user%d", i)},
 			{Key: "createdAt", Value: epoch.Add(time.Duration(i) * time.Minute)},
 			{Key: "legacyCode", Value: fmt.Sprintf("L%05d", i)},
+		}
+	}); err != nil {
+		return err
+	}
+
+	if err := insert(ctx, db.Collection("events"), numEvents, func(i int) bson.D {
+		return bson.D{
+			{Key: "deviceId", Value: i % numDevices},
+			{Key: "kind", Value: kind(i)},
+			{Key: "ts", Value: epoch.Add(time.Duration(i) * time.Second)},
 		}
 	}); err != nil {
 		return err
@@ -269,5 +331,7 @@ func drain(ctx context.Context, cur *mongo.Cursor) error {
 	}
 	return cur.Err()
 }
+
+func kind(i int) string { return fmt.Sprintf("k%d", i%numKinds) }
 
 func pick(r *rand.Rand, s []string) string { return s[r.IntN(len(s))] }

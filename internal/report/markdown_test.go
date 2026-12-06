@@ -38,7 +38,7 @@ func TestMarkdownGolden(t *testing.T) {
 				IndexSource:     "inferred from query plans in the log (only indexes some query used)",
 				Stats:           st,
 				Shapes:          shapes,
-				Result:          analyze.Analyze(shapes, analyze.InferIndexes(shapes), analyze.DefaultOptions),
+				Result:          analyze.Analyze(shapes, analyze.InferIndexes(shapes), st.Inserts, analyze.DefaultOptions),
 				Options:         analyze.DefaultOptions,
 				IndexReviewNote: "needs --uri (listIndexes and $indexStats on every member).",
 			}

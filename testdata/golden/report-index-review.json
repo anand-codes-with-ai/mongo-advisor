@@ -11,6 +11,7 @@
     "records": 0,
     "shapes": 0,
     "not_analyzed_over_max_shapes": 0,
+    "insert_commands": 0,
     "skipped": {},
     "profilers": [],
     "options": {

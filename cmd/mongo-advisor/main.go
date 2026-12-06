@@ -208,7 +208,7 @@ func collect(uri string, logs, dbs []string, maxShapes int, opts analyze.Options
 			in.IndexSource += fmt.Sprintf(" (failed for %d collections; inferred from query plans for those)", failed)
 		}
 	}
-	in.Result = analyze.Analyze(in.Shapes, existing, opts)
+	in.Result = analyze.Analyze(in.Shapes, existing, in.Stats.Inserts, opts)
 
 	if client == nil {
 		in.IndexReviewNote = "needs --uri (listIndexes and $indexStats on every member)."

@@ -3,8 +3,10 @@ package ingest
 import (
 	"bytes"
 	"compress/gzip"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -32,9 +34,10 @@ func TestReadLogFixtures(t *testing.T) {
 		t.Run(v, func(t *testing.T) {
 			ops, st := readFixture(t, v)
 			// 6 workload scenarios + X_ejson + U_or + G_getmore find and 2 getMores,
-			// + 2 collation, 2 regex, hint and count (V_view, S_timeseries skipped).
-			if len(ops) != 17 || st.Used != 17 {
-				t.Fatalf("got %d ops (Used %d), want 17; skipped %v", len(ops), st.Used, st.Skipped)
+			// + 2 collation, 2 regex, hint and count (V_view, S_timeseries skipped),
+			// + 8 W_ write/count/distinct statements (+2 bulkWrite on 8.0+).
+			if want := wantOps(v); len(ops) != want || st.Used != want {
+				t.Fatalf("got %d ops (Used %d), want %d; skipped %v", len(ops), st.Used, want, st.Skipped)
 			}
 			if st.Skipped["view or time-series collection"] != 2 {
 				t.Errorf("view skipped = %d, want 2", st.Skipped["view or time-series collection"])
@@ -42,13 +45,11 @@ func TestReadLogFixtures(t *testing.T) {
 			if st.Skipped["truncated command"] != 1 {
 				t.Errorf("truncated skipped = %d, want 1", st.Skipped["truncated command"])
 			}
-			if st.Skipped["unsupported command insert"] != 1 {
-				t.Errorf("insert skipped = %d, want 1", st.Skipped["unsupported command insert"])
-			}
 			if st.Skipped["internal namespace"] == 0 {
 				t.Error("admin namespace line was not skipped")
 			}
 
+			checkWrites(t, v, ops, st)
 			var getMores, hints, collations int
 			for _, op := range ops {
 				if op.Hint {
@@ -57,7 +58,7 @@ func TestReadLogFixtures(t *testing.T) {
 				if op.Collation == `{"locale":"en","strength":2}` {
 					collations++
 				}
-				if op.Source != "log" || (op.DB != "advisor_test" && op.DB != "m6") || op.Time.IsZero() || op.QueryHash == "" {
+				if op.Source != "log" || !slices.Contains([]string{"advisor_test", "m6", "m7"}, op.DB) || op.Time.IsZero() || (op.QueryHash == "" && (op.Cmd == "find" || op.Cmd == "aggregate")) {
 					t.Errorf("incomplete op: %+v", op)
 				}
 				if op.GetMore {
@@ -67,8 +68,8 @@ func TestReadLogFixtures(t *testing.T) {
 					}
 				}
 			}
-			if hints != 1 || collations != 1 {
-				t.Errorf("hint ops %d, collation ops %d, want 1 and 1", hints, collations)
+			if hints != 2 || collations != 2 {
+				t.Errorf("hint ops %d, collation ops %d, want 2 and 2 (I_hint, L_query_collation, W_update_hint)", hints, collations)
 			}
 			if getMores != 2 {
 				t.Errorf("getMores = %d, want 2", getMores)
@@ -110,7 +111,7 @@ func TestOpenLogGzip(t *testing.T) {
 	var st Stats
 	var ops []Op
 	err = ReadLog(f, &st, func(op Op) { ops = append(ops, op) })
-	if err != nil || len(ops) != 17 {
+	if err != nil || len(ops) != wantOps("8.2") {
 		t.Fatalf("gzip: %d ops, err %v", len(ops), err)
 	}
 }
@@ -149,5 +150,47 @@ func TestReadLogLongLine(t *testing.T) {
 	}
 	if n != copies+2 || st.Used != n || st.Records != n {
 		t.Fatalf("got %d ops, stats %+v; want %d", n, st, copies+2)
+	}
+}
+
+// wantOps is the number of usable ops in a version's fixtures.
+func wantOps(v string) int {
+	if v == "8.2" {
+		return 27 // bulkWrite statements exist from 8.0
+	}
+	return 25
+}
+
+// checkWrites checks the W_ write fixtures: per-statement updates and
+// deletes, findAndModify, count and distinct become ops; inserts only count.
+func checkWrites(t *testing.T, v string, ops []Op, st Stats) {
+	t.Helper()
+	cmds := map[string]int{}
+	for _, op := range ops {
+		if op.DB != "m7" {
+			continue
+		}
+		cmds[op.Cmd]++
+		if op.Cmd == "update" && op.Filter == nil {
+			t.Errorf("update without filter: %+v", op)
+		}
+		if op.Cmd == "distinct" && op.DistinctKey != "dev" {
+			t.Errorf("distinct key %q", op.DistinctKey)
+		}
+	}
+	want := map[string]int{"update": 3, "delete": 1, "findAndModify": 2, "count": 1, "distinct": 1}
+	if v == "8.2" {
+		want["update"], want["delete"] = 4, 2
+	}
+	if !maps.Equal(cmds, want) {
+		t.Errorf("m7 commands %v, want %v", cmds, want)
+	}
+	if st.Inserts["m7.ev"] != 1 {
+		t.Errorf("inserts %v, want m7.ev: 1", st.Inserts)
+	}
+	for _, op := range ops {
+		if op.DB == "m7" && op.Cmd == "update" && lookup(op.Filter, "dev") == int32(7) && op.NReturned != 10 {
+			t.Errorf("updateMany matched %d, want 10", op.NReturned)
+		}
 	}
 }

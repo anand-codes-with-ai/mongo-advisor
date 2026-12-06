@@ -74,8 +74,9 @@ func Waste(s shape.Shape) int64 {
 }
 
 // Analyze turns shapes into recommendations. existing maps "db.coll" to its
-// indexes; for collections missing from it no index is known.
-func Analyze(shapes []shape.Shape, existing map[string][]ingest.Index, opts Options) Result {
+// indexes; for collections missing from it no index is known. inserts counts
+// recorded insert commands per "db.coll", for the write-load note.
+func Analyze(shapes []shape.Shape, existing map[string][]ingest.Index, inserts map[string]int, opts Options) Result {
 	var res Result
 	byKey := map[string]*Recommendation{}
 	segsByRec := map[string][]segments{}
@@ -111,6 +112,7 @@ func Analyze(shapes []shape.Shape, existing map[string][]ingest.Index, opts Opti
 	}
 
 	merge(byKey, segsByRec)
+	writeLoad(byKey, shapes, existing, inserts)
 
 	for _, r := range byKey {
 		r.Reasons = dedupe(r.Reasons)
@@ -167,6 +169,37 @@ func (r *Recommendation) add(s shape.Shape, waste int64) {
 	for _, p := range s.Preds {
 		if p.Class == shape.In && len(s.Sort) > 0 {
 			r.Notes = append(r.Notes, fmt.Sprintf("%s uses $in with a sort: treated as equality; with 201+ values MongoDB treats it as a range (ESR guideline)", p.Path))
+		}
+	}
+}
+
+// writeHeavyIndexes is how many indexes a write-heavy collection must already
+// have before a new one gets a write-cost note.
+const writeHeavyIndexes = 5
+
+// writeLoad notes recommendations on collections that recorded at least as
+// many writes as reads and already have writeHeavyIndexes indexes: every
+// index slows every insert, and every update of its fields.
+func writeLoad(byKey map[string]*Recommendation, shapes []shape.Shape, existing map[string][]ingest.Index, inserts map[string]int) {
+	reads, writes := map[string]int64{}, map[string]int64{}
+	for ns, n := range inserts {
+		writes[ns] += int64(n)
+	}
+	for _, s := range shapes {
+		ns := s.DB + "." + s.Coll
+		switch s.Cmd {
+		case "update", "delete", "findAndModify":
+			writes[ns] += s.Count
+		default:
+			reads[ns] += s.Count
+		}
+	}
+	for _, r := range byKey {
+		ns := r.DB + "." + r.Coll
+		w, n := writes[ns], len(existing[ns])
+		if w > 0 && w >= reads[ns] && n >= writeHeavyIndexes {
+			r.Notes = append(r.Notes, fmt.Sprintf(
+				"write-heavy collection: %d writes vs %d reads recorded and %d indexes already; each index slows every insert and every update of its fields", w, reads[ns], n))
 		}
 	}
 }
@@ -253,9 +286,10 @@ func dedupe(s []string) []string {
 
 // segments is a shape in ESR terms.
 type segments struct {
-	eq   []string // equality and $in fields, sorted
-	sort []shape.SortKey
-	rng  []string // range fields not in the sort, sorted
+	eq    []string // equality and $in fields, sorted
+	sort  []shape.SortKey
+	rng   []string // range fields not in the sort, sorted
+	extra string   // distinct key not in the filter: appended so the index covers it
 }
 
 func segmentsOf(s shape.Shape) segments {
@@ -279,6 +313,9 @@ func segmentsOf(s shape.Shape) segments {
 			g.rng = append(g.rng, p.Path)
 		}
 	}
+	if k := s.DistinctKey; k != "" && !slices.Contains(g.eq, k) && !slices.Contains(g.rng, k) && !inSort[k] {
+		g.extra = k
+	}
 	return g // Preds are sorted by path, so eq and rng are too
 }
 
@@ -293,6 +330,9 @@ func (g segments) candidate() []ingest.IndexKey {
 	}
 	for _, p := range g.rng {
 		keys = append(keys, ingest.IndexKey{Path: p, Dir: 1})
+	}
+	if g.extra != "" {
+		keys = append(keys, ingest.IndexKey{Path: g.extra, Dir: 1})
 	}
 	return keys
 }

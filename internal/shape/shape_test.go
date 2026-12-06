@@ -65,6 +65,9 @@ func TestNormalize(t *testing.T) {
 		{"$regex literal", find(d("a", d("$regex", bson.Regex{Pattern: "^x", Options: "s"})), nil), "db.c find {a:range}"},
 		{"collation", collated(find(d("a", 1), nil), `{"locale":"fr"}`), `db.c find {a:eq} collation{"locale":"fr"}`},
 		{"hint unsupported", hinted(find(d("a", 1), nil)), "db.c find unsupported(hint)"},
+		{"count", ingest.Op{DB: "db", Coll: "c", Cmd: "count", Filter: d("a", 1)}, "db.c count {a:eq}"},
+		{"distinct", ingest.Op{DB: "db", Coll: "c", Cmd: "distinct", Filter: d("a", 1), DistinctKey: "b"}, "db.c distinct {a:eq} key{b}"},
+		{"update", ingest.Op{DB: "db", Coll: "c", Cmd: "update", Filter: d("a", d("$gt", 1))}, "db.c update {a:range}"},
 		{"agg count", agg(d("$match", d("a", 1)), d("$group", d("_id", 1))), "db.c aggregate {a:eq} count"},
 		{"agg $count after sort", agg(d("$match", d("a", 1)), d("$sort", d("b", 1)), d("$count", "n")), "db.c aggregate {a:eq} sort{b:1} count"},
 		{"fields sorted", find(d("z", 1, "a", 1), nil), "db.c find {a:eq,z:eq}"},
@@ -136,8 +139,19 @@ func TestGroupFixtures(t *testing.T) {
 		"m6.items find {s:other}",                                    // R_regex_ci
 		"m6.items find {s:range}",                                    // R_regex_prefix
 		"m6.names find {name:eq}",                                    // L_collection_collation
+		"m7.ev count {kind:eq}",                                      // W_count
+		"m7.ev delete {dev:eq,kind:eq}",                              // W_delete
+		"m7.ev distinct {kind:eq} key{dev}",                          // W_distinct
+		"m7.ev findAndModify {dev:eq}",                               // W_fam_remove
+		"m7.ev findAndModify {dev:eq} sort{n:-1}",                    // W_fam_update
+		"m7.ev update unsupported(hint)",                             // W_update_hint
+		"m7.ev update {dev:eq}",                                      // W_update, W_upsert (+ bulkWrite update)
 	}
 	for _, v := range []string{"6.0", "7.0", "8.2"} {
+		want := want
+		if v == "8.2" { // bulkWrite delete statement
+			want = slices.Insert(slices.Clone(want), slices.Index(want, "m7.ev delete {dev:eq,kind:eq}")+1, "m7.ev delete {dev:eq}")
+		}
 		for source, ops := range map[string][]ingest.Op{"log": logOps(t, v), "profile": profileOps(t, v)} {
 			var keys []string
 			for _, s := range Group(ops) {

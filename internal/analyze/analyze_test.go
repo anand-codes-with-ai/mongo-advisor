@@ -3,6 +3,7 @@ package analyze
 import (
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/anand-codes-with-ai/mongo-advisor/internal/ingest"
@@ -121,7 +122,7 @@ func TestAnalyzeThresholdAndExisting(t *testing.T) {
 			{Name: "b_partial", Keys: keys(t, "b: 1"), Partial: true}, // ignored
 		},
 	}
-	res := Analyze(shapes, existing, DefaultOptions)
+	res := Analyze(shapes, existing, nil, DefaultOptions)
 	var got []string
 	for _, r := range res.Recommendations {
 		got = append(got, ingest.KeysString(r.Keys))
@@ -177,7 +178,7 @@ func TestCollation(t *testing.T) {
 		{"fr query, fr index on simple collection", collated, frIndex, true},
 	}
 	for _, tt := range tests {
-		res := Analyze([]shape.Shape{tt.s}, map[string][]ingest.Index{"db.c": tt.existing}, DefaultOptions)
+		res := Analyze([]shape.Shape{tt.s}, map[string][]ingest.Index{"db.c": tt.existing}, nil, DefaultOptions)
 		if got := len(res.AlreadyIndexed) == 1; got != tt.served {
 			t.Errorf("%s: served %v, want %v", tt.name, got, tt.served)
 		}
@@ -186,7 +187,7 @@ func TestCollation(t *testing.T) {
 		}
 	}
 	// The same keys with and without collation are two indexes, never merged.
-	res := Analyze([]shape.Shape{plain, collated}, nil, DefaultOptions)
+	res := Analyze([]shape.Shape{plain, collated}, nil, nil, DefaultOptions)
 	if len(res.Recommendations) != 2 {
 		t.Errorf("got %d recommendations, want 2", len(res.Recommendations))
 	}
@@ -198,7 +199,7 @@ func TestMerge(t *testing.T) {
 		sh(d("a", 1, "b", 1), nil, 1, 500, 0),
 		sh(d("a", 1), d("z", 1), 1, 300, 0), // { a, z } does not serve { a, b }, and vice versa
 	}
-	res := Analyze(shapes, nil, DefaultOptions)
+	res := Analyze(shapes, nil, nil, DefaultOptions)
 	if len(res.Recommendations) != 2 {
 		t.Fatalf("got %d recommendations, want 2: %+v", len(res.Recommendations), res.Recommendations)
 	}
@@ -209,7 +210,7 @@ func TestMerge(t *testing.T) {
 }
 
 func TestInWithSortNote(t *testing.T) {
-	res := Analyze([]shape.Shape{sh(d("a", d("$in", bson.A{1, 2})), d("b", 1), 1, 1000, 1)}, nil, DefaultOptions)
+	res := Analyze([]shape.Shape{sh(d("a", d("$in", bson.A{1, 2})), d("b", 1), 1, 1000, 1)}, nil, nil, DefaultOptions)
 	if len(res.Recommendations) != 1 || len(res.Recommendations[0].Notes) != 1 {
 		t.Fatalf("want one recommendation with a $in note: %+v", res.Recommendations)
 	}
@@ -229,16 +230,19 @@ func TestAnalyzeFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	shapes := g.Shapes()
-	res := Analyze(shapes, InferIndexes(shapes), DefaultOptions)
+	res := Analyze(shapes, InferIndexes(shapes), nil, DefaultOptions)
 
 	want := []string{
 		"advisor_test.orders { customerId: 1, status: 1 } ",           // A + D
 		"advisor_test.orders { region: 1, createdAt: 1 } ",            // C + G_getmore
 		"advisor_test.orders { region: 1, status: 1, total: -1 } ",    // E
 		"advisor_test.orders { status: 1, createdAt: -1, total: 1 } ", // B
-		"m6.items { a: 1 } ",                             // K_count: 2000 docs read
-		`m6.items { s: 1 } {"locale":"en","strength":2}`, // L_query_collation
-		"m6.names { name: 1 } ",                          // L_collection_collation
+		"m7.ev { dev: 1, kind: 1 } ",                                  // W_delete + W_update/W_upsert (+ bulkWrite)
+		"m7.ev { kind: 1, dev: 1 } ",                                  // W_distinct (key dev appended) + W_count
+		"m7.ev { dev: 1, n: -1 } ",                                    // W_fam_update: in-memory sort
+		"m6.items { a: 1 } ",                                          // K_count: 2000 docs read
+		`m6.items { s: 1 } {"locale":"en","strength":2}`,              // L_query_collation
+		"m6.names { name: 1 } ",                                       // L_collection_collation
 	}
 	var got []string
 	for _, r := range res.Recommendations {
@@ -250,9 +254,10 @@ func TestAnalyzeFixture(t *testing.T) {
 	if res.Recommendations[0].Impact != (200000-25)+(40105-6) {
 		t.Errorf("A+D impact = %d", res.Recommendations[0].Impact)
 	}
-	// Unsupported: U_or, I_hint. Efficient adds both R_regex (89 wasted each).
-	if len(res.Unsupported) != 2 || res.Efficient != 4 || len(res.AlreadyIndexed) != 0 {
-		t.Errorf("unsupported %d efficient %d alreadyIndexed %d, want 2, 4, 0",
+	// Unsupported: U_or, I_hint, W_update_hint. Efficient adds both R_regex
+	// (89 wasted each) and W_fam_remove (10).
+	if len(res.Unsupported) != 3 || res.Efficient != 5 || len(res.AlreadyIndexed) != 0 {
+		t.Errorf("unsupported %d efficient %d alreadyIndexed %d, want 3, 5, 0",
 			len(res.Unsupported), res.Efficient, len(res.AlreadyIndexed))
 	}
 }
@@ -261,7 +266,7 @@ func TestInferIndexesCollation(t *testing.T) {
 	s := sh(d("a", 1), nil, 1, 1000, 1)
 	s.Collation = `{"locale":"fr"}`
 	s.Plans = map[string]int64{"IXSCAN { a: 1 }": 1}
-	res := Analyze([]shape.Shape{s}, InferIndexes([]shape.Shape{s}), DefaultOptions)
+	res := Analyze([]shape.Shape{s}, InferIndexes([]shape.Shape{s}), nil, DefaultOptions)
 	if len(res.AlreadyIndexed) != 1 || len(res.Recommendations) != 0 {
 		t.Errorf("collated query on the index it used: %+v", res)
 	}
@@ -275,5 +280,54 @@ func TestIndexName(t *testing.T) {
 	r.Collation = `{"locale":"en","strength":2}`
 	if got := IndexName(r); got != "username_1_createdAt_-1_en_strength_2" {
 		t.Errorf("collated: %s", got)
+	}
+}
+
+func TestDistinctKeyAppended(t *testing.T) {
+	op := ingest.Op{DB: "db", Coll: "c", Cmd: "distinct", Filter: d("a", 1), DistinctKey: "b"}
+	s := shape.Normalize(op)
+	s.Count, s.DocsExamined, s.NReturned = 1, 5000, 3
+	res := Analyze([]shape.Shape{s}, nil, nil, DefaultOptions)
+	if len(res.Recommendations) != 1 || ingest.KeysString(res.Recommendations[0].Keys) != "{ a: 1, b: 1 }" {
+		t.Fatalf("got %+v", res.Recommendations)
+	}
+	// The key already in the filter is not repeated.
+	op.Filter = d("b", d("$gt", 1))
+	s = shape.Normalize(op)
+	s.Count, s.DocsExamined = 1, 5000
+	res = Analyze([]shape.Shape{s}, nil, nil, DefaultOptions)
+	if got := ingest.KeysString(res.Recommendations[0].Keys); got != "{ b: 1 }" {
+		t.Errorf("got %s", got)
+	}
+}
+
+func TestWriteLoadNote(t *testing.T) {
+	read := sh(d("a", 1), nil, 10, 1000, 1)
+	write := shape.Normalize(ingest.Op{DB: "db", Coll: "c", Cmd: "update", Filter: d("b", 1)})
+	write.Count, write.DocsExamined = 5, 1000
+	five := []ingest.Index{}
+	for _, k := range []string{"_id: 1", "x: 1", "y: 1", "z: 1", "w: 1"} {
+		five = append(five, ingest.Index{Keys: keys(t, k)})
+	}
+	note := func(inserts int, existing []ingest.Index) bool {
+		res := Analyze([]shape.Shape{read, write}, map[string][]ingest.Index{"db.c": existing},
+			map[string]int{"db.c": inserts}, DefaultOptions)
+		for _, r := range res.Recommendations {
+			for _, n := range r.Notes {
+				if strings.HasPrefix(n, "write-heavy") {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if note(0, five) {
+		t.Error("5 writes vs 10 reads: no note expected")
+	}
+	if !note(5, five) {
+		t.Error("10 writes vs 10 reads with 5 indexes: note expected")
+	}
+	if note(5, five[:4]) {
+		t.Error("4 indexes: no note expected")
 	}
 }
