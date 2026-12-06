@@ -36,6 +36,9 @@ func agg(stages ...D) ingest.Op {
 	return ingest.Op{DB: "db", Coll: "c", Cmd: "aggregate", Pipeline: p}
 }
 
+func collated(op ingest.Op, c string) ingest.Op { op.Collation = c; return op }
+func hinted(op ingest.Op) ingest.Op             { op.Hint = true; return op }
+
 func TestNormalize(t *testing.T) {
 	tests := []struct {
 		name string
@@ -52,7 +55,18 @@ func TestNormalize(t *testing.T) {
 		{"range", find(d("a", d("$gte", 1, "$lt", 9)), nil), "db.c find {a:range}"},
 		{"in", find(d("a", d("$in", A{1, 2})), nil), "db.c find {a:in}"},
 		{"other ops", find(d("a", d("$ne", 1), "b", d("$exists", true)), nil), "db.c find {a:other,b:other}"},
-		{"regex literal", find(d("a", bson.Regex{Pattern: "^x"}), nil), "db.c find {a:other}"},
+		{"prefix regex is range", find(d("a", bson.Regex{Pattern: "^x"}), nil), "db.c find {a:range}"},
+		{"\\A prefix regex", find(d("a", bson.Regex{Pattern: `\Ax`}), nil), "db.c find {a:range}"},
+		{"unanchored regex", find(d("a", bson.Regex{Pattern: "x"}), nil), "db.c find {a:other}"},
+		{"case-insensitive regex", find(d("a", bson.Regex{Pattern: "^x", Options: "i"}), nil), "db.c find {a:other}"},
+		{"multiline regex", find(d("a", bson.Regex{Pattern: "^x", Options: "m"}), nil), "db.c find {a:other}"},
+		{"$regex string", find(d("a", d("$regex", "^x")), nil), "db.c find {a:range}"},
+		{"$regex with $options i", find(d("a", d("$regex", "^x", "$options", "i")), nil), "db.c find {a:other}"},
+		{"$regex literal", find(d("a", d("$regex", bson.Regex{Pattern: "^x", Options: "s"})), nil), "db.c find {a:range}"},
+		{"collation", collated(find(d("a", 1), nil), `{"locale":"fr"}`), `db.c find {a:eq} collation{"locale":"fr"}`},
+		{"hint unsupported", hinted(find(d("a", 1), nil)), "db.c find unsupported(hint)"},
+		{"agg count", agg(d("$match", d("a", 1)), d("$group", d("_id", 1))), "db.c aggregate {a:eq} count"},
+		{"agg $count after sort", agg(d("$match", d("a", 1)), d("$sort", d("b", 1)), d("$count", "n")), "db.c aggregate {a:eq} sort{b:1} count"},
 		{"fields sorted", find(d("z", 1, "a", 1), nil), "db.c find {a:eq,z:eq}"},
 		{"sort kept in order", find(d("a", 1), d("z", int32(-1), "b", 1.0)), "db.c find {a:eq} sort{z:-1,b:1}"},
 		{"and flattened, best class wins", find(d("$and", A{d("a", d("$gt", 1)), d("a", 2, "b", 3)}), nil), "db.c find {a:eq,b:eq}"},
@@ -92,6 +106,17 @@ func TestGroupStats(t *testing.T) {
 	}
 }
 
+func TestGrouperMax(t *testing.T) {
+	g := Grouper{Max: 2}
+	for _, f := range []string{"a", "b", "a", "c", "d", "b"} {
+		g.Add(find(d(f, 1), nil))
+	}
+	got := g.Shapes()
+	if len(got) != 2 || g.Dropped != 2 || got[0].Count != 2 || got[1].Count != 2 {
+		t.Errorf("shapes %d dropped %d, want 2 shapes of 2 ops and 2 dropped", len(got), g.Dropped)
+	}
+}
+
 // TestGroupFixtures checks that real logs and profiler output from every
 // version yield the same shapes.
 func TestGroupFixtures(t *testing.T) {
@@ -105,6 +130,12 @@ func TestGroupFixtures(t *testing.T) {
 		"advisor_test.orders find {region:eq} sort{createdAt:1}",
 		"advisor_test.orders find {status:eq,total:range} sort{createdAt:-1}",
 		"advisor_test.users find {email:eq}",
+		"m6.items aggregate {a:eq} count",                            // K_count
+		"m6.items find unsupported(hint)",                            // I_hint
+		`m6.items find {s:eq} collation{"locale":"en","strength":2}`, // L_query_collation
+		"m6.items find {s:other}",                                    // R_regex_ci
+		"m6.items find {s:range}",                                    // R_regex_prefix
+		"m6.names find {name:eq}",                                    // L_collection_collation
 	}
 	for _, v := range []string{"6.0", "7.0", "8.2"} {
 		for source, ops := range map[string][]ingest.Op{"log": logOps(t, v), "profile": profileOps(t, v)} {

@@ -22,6 +22,7 @@ type Input struct {
 	Stats       ingest.Stats
 	Profiles    []ingest.ProfileStatus
 	Shapes      []shape.Shape
+	Dropped     int64 // operations of shapes past the --max-shapes cap
 	Result      analyze.Result
 	Options     analyze.Options
 
@@ -47,13 +48,13 @@ func Markdown(w io.Writer, in Input) error {
 		b.WriteString("|---|---|---|---:|---:|---:|---|---|\n")
 		for i, rec := range r.Recommendations {
 			fmt.Fprintf(b, "| %d | `%s.%s` | `%s` | %d | %d | %d | %s | %s |\n", i+1, rec.DB, rec.Coll,
-				ingest.KeysString(rec.Keys), rec.Impact, rec.Executions, rec.Examined/max(rec.Returned, 1),
+				recIndex(rec), rec.Impact, rec.Executions, rec.Examined/max(rec.Returned, 1),
 				strings.Join(rec.Reasons, ", "), code(rec.Plans))
 		}
 		b.WriteString("\nImpact is the reads beyond what the queries returned, summed over the\n" +
 			"executions seen. It is a ranking, not a guaranteed saving.\n\n")
 		for i, rec := range r.Recommendations {
-			fmt.Fprintf(b, "**%d.** `%s.%s` `%s` serves:\n\n", i+1, rec.DB, rec.Coll, ingest.KeysString(rec.Keys))
+			fmt.Fprintf(b, "**%d.** `%s.%s` `%s` serves:\n\n", i+1, rec.DB, rec.Coll, recIndex(rec))
 			for _, s := range rec.Shapes {
 				fmt.Fprintf(b, "- `%s`\n", s)
 			}
@@ -93,7 +94,7 @@ func Markdown(w io.Writer, in Input) error {
 
 	if len(r.Unsupported) > 0 {
 		fmt.Fprintf(b, "## Not analyzed (%d)\n\n", len(r.Unsupported))
-		b.WriteString("v0.1 does not build indexes for these query forms.\n\n")
+		b.WriteString("No index is suggested for these shapes; the reason is in parentheses.\n\n")
 		b.WriteString("| Shape | Executions | Wasted reads |\n|---|---:|---:|\n")
 		for _, s := range r.Unsupported {
 			fmt.Fprintf(b, "| `%s` | %d | %d |\n", s.Key, s.Count, analyze.Waste(s))
@@ -129,6 +130,9 @@ func writeInput(b *strings.Builder, in Input) {
 	for _, r := range reasons {
 		fmt.Fprintf(b, "  - skipped %d: %s\n", in.Stats.Skipped[r], r)
 	}
+	if in.Dropped > 0 {
+		fmt.Fprintf(b, "  - not analyzed %d: new query shapes past the --max-shapes cap\n", in.Dropped)
+	}
 	for _, p := range in.Profiles {
 		if p.LevelError != "" {
 			fmt.Fprintf(b, "- Profiler on `%s`: settings unknown (%s), %d entries\n", p.DB, p.LevelError, p.Entries)
@@ -158,9 +162,23 @@ func window(shapes []shape.Shape) (first, last time.Time) {
 	return first, last
 }
 
+// recIndex renders a recommended index with its collation, if any.
+func recIndex(r analyze.Recommendation) string {
+	if r.Collation == "" {
+		return ingest.KeysString(r.Keys)
+	}
+	return ingest.KeysString(r.Keys) + " collation " + r.Collation
+}
+
 func createCommand(r analyze.Recommendation) string {
-	return fmt.Sprintf("db.getSiblingDB(%s).getCollection(%s).createIndex(%s)",
-		strconv.Quote(r.DB), strconv.Quote(r.Coll), jsKeys(r.Keys))
+	opts := ""
+	if r.Collation != "" {
+		// An explicit name: the default one (a_1) may already be taken by the
+		// same keys without this collation.
+		opts = fmt.Sprintf(", { name: %s, collation: %s }", strconv.Quote(analyze.IndexName(r)), r.Collation)
+	}
+	return fmt.Sprintf("db.getSiblingDB(%s).getCollection(%s).createIndex(%s%s)",
+		strconv.Quote(r.DB), strconv.Quote(r.Coll), jsKeys(r.Keys), opts)
 }
 
 func indexCommand(db, coll, verb, name string) string {

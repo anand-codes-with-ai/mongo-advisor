@@ -15,3 +15,14 @@ Each file also holds the first log line (not a slow query), one `insert`, and
 8.0 is missing: `mongo:8.0` refuses to start on the dev machine's Docker kernel
 (SERVER-121912). 8.2 has the same 8.0+ fields (`planCacheShapeHash`,
 `workingMillis`, `queryShapeHash`).
+
+Added for v0.2 (database `m6`, same capture on 6.0, 7.0 and 8.2, first line per
+scenario):
+
+- `V_view`, `S_timeseries`: queries on a view and a time-series collection
+  (both carry `resolvedViews`; 8.0+ also `collectionType`), skipped
+- `L_collection_collation`: a collection with a default collation, no query
+  collation; `L_query_collation`: a query with `{locale: "en", strength: 2}`
+- `R_regex_prefix` (`/^n1/`), `R_regex_ci` (`$regex` with `$options: "i"`)
+- `I_hint`: `hint({_id: 1})`
+- `K_count`: `countDocuments` (an aggregate with `$match` then `$group`)

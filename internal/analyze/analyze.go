@@ -13,6 +13,7 @@ import (
 
 	"github.com/anand-codes-with-ai/mongo-advisor/internal/ingest"
 	"github.com/anand-codes-with-ai/mongo-advisor/internal/shape"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // Options tunes when a shape gets a recommendation.
@@ -32,9 +33,10 @@ var DefaultOptions = Options{MinWaste: 100, MinWindow: 7 * 24 * time.Hour}
 type Recommendation struct {
 	DB, Coll   string
 	Keys       []ingest.IndexKey
-	Impact     int64 // wasted reads of the shapes it serves
-	Executions int64 // executions of those shapes
-	Examined   int64 // max(keysExamined, docsExamined) of those shapes
+	Collation  string // ingest.CollationKey to create it with; "" for the collection default
+	Impact     int64  // wasted reads of the shapes it serves
+	Executions int64  // executions of those shapes
+	Examined   int64  // max(keysExamined, docsExamined) of those shapes
 	Returned   int64
 	Shapes     []string // shape keys it serves
 	Reasons    []string // COLLSCAN, in-memory sort, examined/returned ratio
@@ -60,8 +62,13 @@ type Result struct {
 
 // Waste is the reads a shape did beyond what it returned:
 // max(keysExamined, docsExamined) - nReturned, so index-only (covered) scans
-// count too.
+// count too. A count returns one number however many documents match; with
+// the right index it reads keys only (COUNT_SCAN), so its waste is the
+// documents it read.
 func Waste(s shape.Shape) int64 {
+	if s.CountLike {
+		return s.DocsExamined
+	}
 	w := max(s.KeysExamined, s.DocsExamined) - s.NReturned
 	return max(w, 0)
 }
@@ -89,14 +96,14 @@ func Analyze(shapes []shape.Shape, existing map[string][]ingest.Index, opts Opti
 			continue
 		}
 		ns := s.DB + "." + s.Coll
-		if ix, ok := servedBy(existing[ns], seg); ok {
+		if ix, ok := servedBy(existing[ns], seg, s.Collation); ok {
 			res.AlreadyIndexed = append(res.AlreadyIndexed, AlreadyIndexed{s, ix, waste, reasons(s)[0]})
 			continue
 		}
-		k := ns + " " + ingest.KeysString(cand)
+		k := ns + " " + ingest.KeysString(cand) + " " + s.Collation
 		r, ok := byKey[k]
 		if !ok {
-			r = &Recommendation{DB: s.DB, Coll: s.Coll, Keys: cand}
+			r = &Recommendation{DB: s.DB, Coll: s.Coll, Keys: cand, Collation: s.Collation}
 			byKey[k] = r
 		}
 		r.add(s, waste)
@@ -122,6 +129,29 @@ func Analyze(shapes []shape.Shape, existing map[string][]ingest.Index, opts Opti
 		return a.DB+a.Coll+ingest.KeysString(a.Keys) < b.DB+b.Coll+ingest.KeysString(b.Keys)
 	})
 	return res
+}
+
+// IndexName is the name to create r with: MongoDB's default (a_1_b_-1), plus
+// the collation for a collated index, e.g. username_1_en_strength_2.
+func IndexName(r Recommendation) string {
+	parts := make([]string, 0, len(r.Keys))
+	for _, k := range r.Keys {
+		parts = append(parts, k.Path+"_"+strconv.Itoa(k.Dir))
+	}
+	name := strings.Join(parts, "_")
+	if r.Collation != "" {
+		var c bson.D
+		if err := bson.UnmarshalExtJSON([]byte(r.Collation), false, &c); err == nil {
+			for _, e := range c {
+				if e.Key == "locale" {
+					name += fmt.Sprintf("_%v", e.Value)
+				} else {
+					name += fmt.Sprintf("_%s_%v", e.Key, e.Value)
+				}
+			}
+		}
+	}
+	return name
 }
 
 func (r *Recommendation) add(s shape.Shape, waste int64) {
@@ -154,7 +184,7 @@ func merge(byKey map[string]*Recommendation, segs map[string][]segments) {
 		var best string
 		for _, y := range keys {
 			ry, ok := byKey[y]
-			if !ok || y == x || ry.DB != rx.DB || ry.Coll != rx.Coll || len(ry.Keys) <= len(rx.Keys) {
+			if !ok || y == x || ry.DB != rx.DB || ry.Coll != rx.Coll || ry.Collation != rx.Collation || len(ry.Keys) <= len(rx.Keys) {
 				continue
 			}
 			if !servesAll(ry.Keys, segs[x]) {
@@ -198,7 +228,10 @@ func reasons(s shape.Shape) []string {
 	if s.SortStages > 0 {
 		out = append(out, "in-memory sort")
 	}
-	if max(s.KeysExamined, s.DocsExamined) >= 10*max(s.NReturned, 1) {
+	switch {
+	case s.CountLike:
+		out = append(out, countReason)
+	case max(s.KeysExamined, s.DocsExamined) >= 10*max(s.NReturned, 1):
 		out = append(out, ratioReason)
 	}
 	if len(out) == 0 {
@@ -209,6 +242,7 @@ func reasons(s shape.Shape) []string {
 
 const (
 	ratioReason    = "examined 10x+ returned"
+	countReason    = "count reads documents, not just index keys"
 	fallbackReason = "examined more than returned"
 )
 
@@ -263,11 +297,16 @@ func (g segments) candidate() []ingest.IndexKey {
 	return keys
 }
 
-// servedBy returns an existing index that serves the shape. Partial, sparse,
-// collation and non-btree indexes are not considered: they may not apply.
-func servedBy(indexes []ingest.Index, g segments) (ingest.Index, bool) {
+// servedBy returns an existing index that serves the shape. Partial, sparse
+// and non-btree indexes are not considered: they may not apply. The index
+// collation must be the query's: the one it names, else the collection
+// default, which the _id index carries.
+func servedBy(indexes []ingest.Index, g segments, collation string) (ingest.Index, bool) {
+	if collation == "" {
+		collation = DefaultCollation(indexes)
+	}
 	for _, ix := range indexes {
-		if ix.Btree() && !ix.Partial && !ix.Sparse && !ix.Collation && serves(ix.Keys, g) {
+		if ix.Btree() && !ix.Partial && !ix.Sparse && ix.Collation == collation && serves(ix.Keys, g) {
 			return ix, true
 		}
 	}
@@ -303,6 +342,16 @@ func serves(keys []ingest.IndexKey, g segments) bool {
 		}
 	}
 	return sameSet(keys[len(g.eq)+len(g.sort):n], g.rng)
+}
+
+// DefaultCollation is the collection default collation: the _id index's.
+func DefaultCollation(indexes []ingest.Index) string {
+	for _, ix := range indexes {
+		if isID(ix) {
+			return ix.Collation
+		}
+	}
+	return ""
 }
 
 func sameSet(keys []ingest.IndexKey, paths []string) bool {
@@ -350,19 +399,20 @@ func PlanIndexes(summary string) [][]ingest.IndexKey {
 // InferIndexes builds the existing-index map from the plans the shapes used,
 // plus _id on every collection. Use it when there is no connection to list
 // indexes: it only knows indexes that some query used.
+// An index a collated query used has that query's collation.
 func InferIndexes(shapes []shape.Shape) map[string][]ingest.Index {
 	out := map[string][]ingest.Index{}
 	seen := map[string]bool{}
-	addIndex := func(ns string, keys []ingest.IndexKey) {
-		k := ns + ingest.KeysString(keys)
+	addIndex := func(ns string, keys []ingest.IndexKey, collation string) {
+		k := ns + ingest.KeysString(keys) + collation
 		if !seen[k] {
 			seen[k] = true
-			out[ns] = append(out[ns], ingest.Index{Keys: keys})
+			out[ns] = append(out[ns], ingest.Index{Keys: keys, Collation: collation})
 		}
 	}
 	for _, s := range shapes {
 		ns := s.DB + "." + s.Coll
-		addIndex(ns, []ingest.IndexKey{{Path: "_id", Dir: 1}})
+		addIndex(ns, []ingest.IndexKey{{Path: "_id", Dir: 1}}, "")
 		plans := make([]string, 0, len(s.Plans))
 		for p := range s.Plans {
 			plans = append(plans, p)
@@ -370,7 +420,7 @@ func InferIndexes(shapes []shape.Shape) map[string][]ingest.Index {
 		sort.Strings(plans)
 		for _, p := range plans {
 			for _, keys := range PlanIndexes(p) {
-				addIndex(ns, keys)
+				addIndex(ns, keys, s.Collation)
 			}
 		}
 	}

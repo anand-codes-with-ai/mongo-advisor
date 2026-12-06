@@ -22,6 +22,9 @@ type Op struct {
 	Sort     bson.D // find only
 	Pipeline bson.A // aggregate only
 
+	Collation string // CollationKey of the command's collation; "" for none
+	Hint      bool   // the command forces an index
+
 	KeysExamined int64
 	DocsExamined int64
 	NReturned    int64
@@ -56,6 +59,11 @@ func (s *Stats) merge(o Stats) {
 	}
 }
 
+// viewReason is the skip reason for queries on views and time-series
+// collections: indexes go on the underlying collection, and the logged filter
+// is not what runs there.
+const viewReason = "view or time-series collection"
+
 // splitNS splits "db.coll" and reports whether it is a user collection.
 func splitNS(ns string) (db, coll string, ok bool) {
 	db, coll, found := strings.Cut(ns, ".")
@@ -79,6 +87,15 @@ func fromCommand(op *Op, cmd bson.D) string {
 		return "empty command"
 	}
 	op.Cmd = cmd[0].Key
+	coll, _ := lookup(cmd, "collation").(bson.D)
+	op.Collation = CollationKey(coll)
+	switch h := lookup(cmd, "hint").(type) {
+	case nil:
+	case bson.D:
+		op.Hint = len(h) > 0
+	default:
+		op.Hint = h != ""
+	}
 	switch op.Cmd {
 	case "find":
 		op.Filter, _ = lookup(cmd, "filter").(bson.D)

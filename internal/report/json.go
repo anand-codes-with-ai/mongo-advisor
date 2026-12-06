@@ -34,6 +34,7 @@ type jsonInput struct {
 	Operations  int            `json:"operations"`
 	Records     int            `json:"records"`
 	Shapes      int            `json:"shapes"`
+	Dropped     int64          `json:"not_analyzed_over_max_shapes"`
 	Skipped     map[string]int `json:"skipped"`
 	Profilers   []jsonProfiler `json:"profilers"`
 	Options     jsonOptions    `json:"options"`
@@ -69,19 +70,20 @@ type jsonIndex struct {
 }
 
 type jsonRecommendation struct {
-	Rank          int       `json:"rank"`
-	DB            string    `json:"db"`
-	Collection    string    `json:"collection"`
-	Keys          []jsonKey `json:"keys"`
-	Impact        int64     `json:"impact"`
-	Executions    int64     `json:"executions"`
-	Examined      int64     `json:"examined"`
-	Returned      int64     `json:"returned"`
-	Reasons       []string  `json:"reasons"`
-	Plans         []string  `json:"current_plans"`
-	Shapes        []string  `json:"shapes"`
-	Notes         []string  `json:"notes"`
-	CreateCommand string    `json:"create_command"`
+	Rank          int             `json:"rank"`
+	DB            string          `json:"db"`
+	Collection    string          `json:"collection"`
+	Keys          []jsonKey       `json:"keys"`
+	Collation     json.RawMessage `json:"collation,omitempty"` // as for createIndex; absent: collection default
+	Impact        int64           `json:"impact"`
+	Executions    int64           `json:"executions"`
+	Examined      int64           `json:"examined"`
+	Returned      int64           `json:"returned"`
+	Reasons       []string        `json:"reasons"`
+	Plans         []string        `json:"current_plans"`
+	Shapes        []string        `json:"shapes"`
+	Notes         []string        `json:"notes"`
+	CreateCommand string          `json:"create_command"`
 }
 
 type jsonAlreadyIndexed struct {
@@ -163,6 +165,7 @@ func JSON(w io.Writer, in Input) error {
 			Operations:  in.Stats.Used,
 			Records:     in.Stats.Records,
 			Shapes:      len(in.Shapes),
+			Dropped:     in.Dropped,
 			Skipped:     map[string]int{},
 			Profilers:   []jsonProfiler{},
 			Options:     jsonOptions{in.Options.MinWaste, int64(in.Options.MinWindow / time.Second)},
@@ -184,8 +187,13 @@ func JSON(w io.Writer, in Input) error {
 		out.Input.Profilers = append(out.Input.Profilers, jsonProfiler{p.DB, p.Level, p.SlowMS, p.SampleRate, p.Entries, p.LevelError})
 	}
 	for i, rec := range r.Recommendations {
+		var coll json.RawMessage
+		if rec.Collation != "" {
+			coll = json.RawMessage(rec.Collation)
+		}
 		out.Recommendations = append(out.Recommendations, jsonRecommendation{
-			Rank: i + 1, DB: rec.DB, Collection: rec.Coll, Keys: jsonKeys(rec.Keys),
+			Collation: coll,
+			Rank:      i + 1, DB: rec.DB, Collection: rec.Coll, Keys: jsonKeys(rec.Keys),
 			Impact: rec.Impact, Executions: rec.Executions, Examined: rec.Examined, Returned: rec.Returned,
 			Reasons: orEmpty(rec.Reasons), Plans: orEmpty(rec.Plans), Shapes: orEmpty(rec.Shapes), Notes: orEmpty(rec.Notes),
 			CreateCommand: createCommand(rec),

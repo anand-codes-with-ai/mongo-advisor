@@ -55,6 +55,7 @@ analysis window you can lower the threshold, for example
 | `--db NAME` | all with profiling on | databases to read, repeatable (with `--uri` alone) |
 | `--min-waste N` | 100 | recommend only for queries averaging at least N wasted reads per execution (or any in-memory sort) |
 | `--min-window D` | `168h` | index usage observed for less than this on any member is "not enough data", never "unused" |
+| `--max-shapes N` | 50000 | analyze at most N distinct query shapes; operations of further new shapes are counted, not analyzed (0: no cap) |
 | `--format` | `markdown` | `markdown` or `json` |
 | `--out FILE` | stdout | write the report to a file |
 
@@ -114,17 +115,25 @@ log took 15 s).
    51803) or `system.profile`. A `getMore` counts toward the query that opened
    its cursor.
 2. **Normalize** each into a *query shape*: collection, the fields it filters
-   on and how (`eq`, `in`, `range`, `other`), and its sort. Values are dropped.
+   on and how (`eq`, `in`, `range`, `other`), its sort and its collation.
+   Values are dropped. A prefix regex (`/^abc/`) is a range; other regexes,
+   `$ne`, `$nin` and `$exists` are `other` and stay out of the index.
    MongoDB's own `queryHash` differs across versions for the same query, so it
    is kept only as a cross-reference.
 3. **Score** each shape. *Wasted reads* = `max(keysExamined, docsExamined) -
-   nReturned`, summed over executions. Shapes under `--min-waste` per execution
-   and without an in-memory sort are left alone.
+   nReturned`, summed over executions. A count (`countDocuments`, or `$group` /
+   `$count` right after the `$match`) returns one number however many
+   documents match, so its waste is `docsExamined`: with the right index it
+   reads index keys only. Shapes under `--min-waste` per execution and without
+   an in-memory sort are left alone.
 4. **Build an index** with MongoDB's
    [ESR guideline](https://www.mongodb.com/docs/manual/tutorial/equality-sort-range-guideline/):
    equality fields (alphabetical), then sort fields, then range fields.
 5. **Check existing indexes.** If one already fits the shape, the report says
-   "already indexed but still slow" instead of suggesting a duplicate.
+   "already indexed but still slow" instead of suggesting a duplicate. The
+   index must have the query's collation (or, for a query without one, the
+   collection default). A collated suggestion gets its own name, since the
+   default one may be taken by the same keys without the collation.
 6. **Merge.** Identical suggestions combine, and a shorter suggestion folds
    into a longer one that serves all its queries. Rank by total wasted reads.
 7. **Review existing indexes** (with `--uri`): redundant ones (a prefix of
@@ -176,11 +185,16 @@ profile.
   treats it as a range; the report notes when this applies.
 - Commands longer than the log's `maxLogSizeKB` (or the profiler's 50 KB) are
   truncated by MongoDB and skipped. The report counts them.
+- Queries on views and time-series collections are skipped and counted: the
+  filter that runs on the underlying collection is not the logged one.
+- Queries with a `hint` are listed as "not analyzed": they force their index.
+- Collation defaults are global; a few locales (such as `fr_CA`) have their
+  own, so a query naming such a locale may not match its existing index.
 
 Not in v0.1:
 
-- `$or`, `$nor`, `$expr`, `$text` and complex `$in` optimization (reported as
-  "not analyzed")
+- `$or`, `$nor`, `$expr`, `$text`, `hint` and complex `$in` optimization
+  (reported as "not analyzed")
 - `update`, `delete`, `findAndModify`, `count` and `distinct` filters (counted
   as skipped)
 - multikey/array field subtleties

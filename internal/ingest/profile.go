@@ -14,20 +14,21 @@ import (
 // log (millis vs durationMillis).
 // https://www.mongodb.com/docs/manual/reference/database-profiler/
 type profileDoc struct {
-	Op                 string    `bson:"op"`
-	NS                 string    `bson:"ns"`
-	TS                 time.Time `bson:"ts"`
-	Command            bson.D    `bson:"command"`
-	OriginatingCommand bson.D    `bson:"originatingCommand"`
-	PlanSummary        string    `bson:"planSummary"`
-	KeysExamined       int64     `bson:"keysExamined"`
-	DocsExamined       int64     `bson:"docsExamined"`
-	NReturned          int64     `bson:"nreturned"`
-	HasSortStage       bool      `bson:"hasSortStage"`
-	Millis             int64     `bson:"millis"`
-	QueryHash          string    `bson:"queryHash"`
-	PlanCacheShapeHash string    `bson:"planCacheShapeHash"`
-	ErrCode            int       `bson:"errCode"`
+	Op                 string        `bson:"op"`
+	NS                 string        `bson:"ns"`
+	TS                 time.Time     `bson:"ts"`
+	Command            bson.D        `bson:"command"`
+	OriginatingCommand bson.D        `bson:"originatingCommand"`
+	PlanSummary        string        `bson:"planSummary"`
+	KeysExamined       int64         `bson:"keysExamined"`
+	DocsExamined       int64         `bson:"docsExamined"`
+	NReturned          int64         `bson:"nreturned"`
+	HasSortStage       bool          `bson:"hasSortStage"`
+	Millis             int64         `bson:"millis"`
+	QueryHash          string        `bson:"queryHash"`
+	PlanCacheShapeHash string        `bson:"planCacheShapeHash"`
+	ErrCode            int           `bson:"errCode"`
+	ResolvedViews      bson.RawValue `bson:"resolvedViews"` // set for views and time-series collections
 }
 
 // DecodeProfile turns one system.profile document into an Op. It returns
@@ -46,6 +47,10 @@ func DecodeProfile(raw bson.Raw, st *Stats) (Op, bool) {
 	}
 	if p.ErrCode != 0 {
 		st.skip("failed operation")
+		return Op{}, false
+	}
+	if p.ResolvedViews.Type != 0 {
+		st.skip(viewReason)
 		return Op{}, false
 	}
 	cmd := p.Command

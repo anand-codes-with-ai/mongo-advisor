@@ -104,7 +104,8 @@ func TestRedundantRules(t *testing.T) {
 		{"hidden cover", usage(t, "a", "x: 1", 1), usage(t, "b", "x: 1, y: 1", 1), func(_, b *ingest.IndexUsage) { b.Hidden = true }, false},
 		{"partial cover", usage(t, "a", "x: 1", 1), usage(t, "b", "x: 1, y: 1", 1), func(_, b *ingest.IndexUsage) { b.Partial = true }, false},
 		{"sparse cover", usage(t, "a", "x: 1", 1), usage(t, "b", "x: 1, y: 1", 1), func(_, b *ingest.IndexUsage) { b.Sparse = true }, false},
-		{"collation cover", usage(t, "a", "x: 1", 1), usage(t, "b", "x: 1, y: 1", 1), func(_, b *ingest.IndexUsage) { b.Collation = true }, false},
+		{"collation cover", usage(t, "a", "x: 1", 1), usage(t, "b", "x: 1, y: 1", 1), func(_, b *ingest.IndexUsage) { b.Collation = `{"locale":"fr"}` }, false},
+		{"same collation", usage(t, "a", "x: 1", 1), usage(t, "b", "x: 1, y: 1", 1), func(a, b *ingest.IndexUsage) { a.Collation, b.Collation = `{"locale":"fr"}`, `{"locale":"fr"}` }, true},
 		{"id", usage(t, "_id_", "_id: 1", 1), usage(t, "b", "_id: 1, y: 1", 1), nil, false},
 	}
 	for _, tt := range tests {
