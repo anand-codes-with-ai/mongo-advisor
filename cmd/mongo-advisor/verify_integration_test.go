@@ -41,7 +41,7 @@ func TestRecommendationsFixWorkload(t *testing.T) {
 	if err := workload.Run(ctx, client); err != nil {
 		t.Fatal(err)
 	}
-	before, err := collect(uri, nil, []string{workload.DB}, 0, analyze.DefaultOptions)
+	before, err := collect(source{uri: uri, dbs: []string{workload.DB}}, analyze.DefaultOptions)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestRecommendationsFixWorkload(t *testing.T) {
 	if err := workload.Run(ctx, client); err != nil {
 		t.Fatal(err)
 	}
-	after, err := collect(uri, nil, []string{workload.DB}, 0, analyze.DefaultOptions)
+	after, err := collect(source{uri: uri, dbs: []string{workload.DB}}, analyze.DefaultOptions)
 	if err != nil {
 		t.Fatal(err)
 	}
