@@ -29,6 +29,9 @@ const (
 // index-useful one wins.
 var rank = map[Class]int{Eq: 4, In: 3, Range: 2, Other: 1}
 
+// Rank orders classes by how useful they are to an index (higher: more).
+func (c Class) Rank() int { return rank[c] }
+
 type Pred struct {
 	Path  string
 	Class Class
@@ -44,7 +47,8 @@ type Shape struct {
 	Key         string
 	DB, Coll    string
 	Cmd         string    // as ingest.Op.Cmd
-	Preds       []Pred    // sorted by Path
+	Preds       []Pred    // sorted by Path; for an $or, the predicates outside it
+	Branches    [][]Pred  // $or branches, each sorted by Path; branches sorted by key
 	Sort        []SortKey // in sort order
 	Collation   string    // ingest.CollationKey; "" for none
 	CountLike   bool      // returns a count, groups or distinct values, not the matched documents
@@ -81,18 +85,26 @@ func Normalize(op ingest.Op) Shape {
 		s.Unsupported = "hint"
 	}
 	if s.Unsupported == "" {
+		var ors []bson.A
 		preds := map[string]Class{}
-		s.Unsupported = collect(filter, preds)
-		for p, c := range preds {
-			s.Preds = append(s.Preds, Pred{p, c})
+		s.Unsupported = collect(filter, preds, &ors)
+		switch {
+		case s.Unsupported != "":
+		case len(ors) > 1:
+			s.Unsupported = "more than one $or"
+		case len(ors) == 1 && len(ors[0]) == 1: // a one-branch $or is a plain filter
+			d, _ := ors[0][0].(bson.D)
+			s.Unsupported = collect(d, preds, nil)
+		case len(ors) == 1:
+			s.Branches, s.Unsupported = branches(ors[0])
 		}
-		sort.Slice(s.Preds, func(i, j int) bool { return s.Preds[i].Path < s.Preds[j].Path })
+		s.Preds = sorted(preds)
 	}
 	if s.Unsupported == "" {
 		s.Sort, s.Unsupported = sortKeys(sortD)
 	}
 	if s.Unsupported != "" {
-		s.Preds, s.Sort = nil, nil
+		s.Preds, s.Sort, s.Branches = nil, nil, nil
 	}
 	s.Key = key(s)
 	return s
@@ -218,9 +230,38 @@ func leadingMatchSort(pipeline bson.A) (filter, sortD bson.D, countLike bool, un
 	return filter, sortD, countLike, ""
 }
 
-// collect adds each field's predicate class to preds. A non-empty result is
-// the reason the filter is unsupported.
-func collect(filter bson.D, preds map[string]Class) string {
+func sorted(preds map[string]Class) []Pred {
+	out := make([]Pred, 0, len(preds))
+	for p, c := range preds {
+		out = append(out, Pred{p, c})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out
+}
+
+// branches normalizes the clauses of an $or. Each must be a plain filter: an
+// $or inside a branch is not supported.
+func branches(clauses bson.A) ([][]Pred, string) {
+	var out [][]Pred
+	for _, c := range clauses {
+		d, ok := c.(bson.D)
+		if !ok {
+			return nil, "malformed $or"
+		}
+		preds := map[string]Class{}
+		if r := collect(d, preds, nil); r != "" {
+			return nil, r
+		}
+		out = append(out, sorted(preds))
+	}
+	sort.Slice(out, func(i, j int) bool { return predsString(out[i]) < predsString(out[j]) })
+	return out, ""
+}
+
+// collect adds each field's predicate class to preds and, if ors is not nil,
+// the clauses of each $or to ors. A non-empty result is the reason the filter
+// is unsupported.
+func collect(filter bson.D, preds map[string]Class, ors *[]bson.A) string {
 	for _, e := range filter {
 		switch {
 		case e.Key == "$and":
@@ -233,10 +274,18 @@ func collect(filter bson.D, preds map[string]Class) string {
 				if !ok {
 					return "malformed $and"
 				}
-				if r := collect(d, preds); r != "" {
+				if r := collect(d, preds, ors); r != "" {
 					return r
 				}
 			}
+		case e.Key == "$or" && ors != nil:
+			clauses, ok := e.Value.(bson.A)
+			if !ok || len(clauses) == 0 {
+				return "malformed $or"
+			}
+			*ors = append(*ors, clauses)
+		case e.Key == "$or":
+			return "nested $or"
 		case e.Key == "$comment":
 		case strings.HasPrefix(e.Key, "$"):
 			return e.Key // $or, $nor, $expr, $text, $where, ...
@@ -312,6 +361,19 @@ func lookup(d bson.D, key string) any {
 	return nil
 }
 
+func predsString(preds []Pred) string {
+	var b strings.Builder
+	b.WriteByte('{')
+	for i, p := range preds {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "%s:%s", p.Path, p.Class)
+	}
+	b.WriteByte('}')
+	return b.String()
+}
+
 func sortKeys(d bson.D) ([]SortKey, string) {
 	var keys []SortKey
 	for _, e := range d {
@@ -348,14 +410,17 @@ func key(s Shape) string {
 		fmt.Fprintf(&b, "unsupported(%s)", s.Unsupported)
 		return b.String()
 	}
-	b.WriteByte('{')
-	for i, p := range s.Preds {
-		if i > 0 {
-			b.WriteByte(',')
+	b.WriteString(predsString(s.Preds))
+	if len(s.Branches) > 0 {
+		b.WriteString(" or[")
+		for i, br := range s.Branches {
+			if i > 0 {
+				b.WriteByte('|')
+			}
+			b.WriteString(predsString(br))
 		}
-		fmt.Fprintf(&b, "%s:%s", p.Path, p.Class)
+		b.WriteByte(']')
 	}
-	b.WriteByte('}')
 	if len(s.Sort) > 0 {
 		b.WriteString(" sort{")
 		for i, k := range s.Sort {

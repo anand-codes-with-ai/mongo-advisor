@@ -90,25 +90,36 @@ func Analyze(shapes []shape.Shape, existing map[string][]ingest.Index, inserts m
 			res.Efficient++
 			continue
 		}
+		ns := s.DB + "." + s.Coll
+		recommend := func(seg segments, cand []ingest.IndexKey, waste int64) *Recommendation {
+			k := ns + " " + ingest.KeysString(cand) + " " + s.Collation
+			r, ok := byKey[k]
+			if !ok {
+				r = &Recommendation{DB: s.DB, Coll: s.Coll, Keys: cand, Collation: s.Collation}
+				byKey[k] = r
+			}
+			r.add(s, waste)
+			segsByRec[k] = append(segsByRec[k], seg)
+			return r
+		}
+		if len(s.Branches) > 0 {
+			if !orBranches(&res, s, existing[ns], waste, recommend) {
+				s.Unsupported = "$or branch with no indexable field"
+				res.Unsupported = append(res.Unsupported, s)
+			}
+			continue
+		}
 		seg := segmentsOf(s)
 		cand := seg.candidate()
 		if len(cand) == 0 {
 			res.Efficient++
 			continue
 		}
-		ns := s.DB + "." + s.Coll
 		if ix, ok := servedBy(existing[ns], seg, s.Collation); ok {
 			res.AlreadyIndexed = append(res.AlreadyIndexed, AlreadyIndexed{s, ix, waste, reasons(s)[0]})
 			continue
 		}
-		k := ns + " " + ingest.KeysString(cand) + " " + s.Collation
-		r, ok := byKey[k]
-		if !ok {
-			r = &Recommendation{DB: s.DB, Coll: s.Coll, Keys: cand, Collation: s.Collation}
-			byKey[k] = r
-		}
-		r.add(s, waste)
-		segsByRec[k] = append(segsByRec[k], seg)
+		recommend(seg, cand, waste)
 	}
 
 	merge(byKey, segsByRec)
@@ -131,6 +142,75 @@ func Analyze(shapes []shape.Shape, existing map[string][]ingest.Index, inserts m
 		return a.DB+a.Coll+ingest.KeysString(a.Keys) < b.DB+b.Coll+ingest.KeysString(b.Keys)
 	})
 	return res
+}
+
+// orBranches handles an $or shape. MongoDB uses indexes for an $or only when
+// every branch has one; otherwise it scans the collection. So each branch
+// (with the fields outside the $or) gets its own ESR index, those that exist
+// are reused, and the missing ones are recommended together, splitting the
+// shape's waste between them. It returns false if a branch has no field an
+// index could use.
+// https://www.mongodb.com/docs/manual/reference/operator/query/or/#-or-clauses-and-indexes
+func orBranches(res *Result, s shape.Shape, existing []ingest.Index, waste int64,
+	recommend func(segments, []ingest.IndexKey, int64) *Recommendation) bool {
+	type branch struct {
+		seg   segments
+		cand  []ingest.IndexKey
+		index ingest.Index
+		found bool
+	}
+	var all, missing []branch
+	for _, preds := range s.Branches {
+		b := s
+		b.Preds = mergePreds(s.Preds, preds)
+		var br branch
+		br.seg = segmentsOf(b)
+		br.cand = br.seg.candidate()
+		if len(br.cand) == 0 {
+			return false
+		}
+		br.index, br.found = servedBy(existing, br.seg, s.Collation)
+		all = append(all, br)
+		if !br.found {
+			missing = append(missing, br)
+		}
+	}
+	if len(missing) == 0 {
+		res.AlreadyIndexed = append(res.AlreadyIndexed, AlreadyIndexed{s, all[0].index, waste, reasons(s)[0]})
+		return true
+	}
+	parts := make([]string, len(all))
+	for i, br := range all {
+		parts[i] = ingest.KeysString(br.cand)
+		if br.found {
+			parts[i] += " (exists: " + br.index.Name + ")"
+		}
+	}
+	// "start with": a branch index may be merged into a longer one.
+	note := fmt.Sprintf("$or: MongoDB uses indexes only when every branch has one, else it scans the collection; the branches need indexes starting with %s",
+		strings.Join(parts, " and "))
+	for _, br := range missing {
+		r := recommend(br.seg, br.cand, waste/int64(len(missing)))
+		r.Notes = append(r.Notes, note)
+	}
+	return true
+}
+
+// mergePreds is outer plus branch predicates, sorted by path; for a field in
+// both, the more index-useful class wins.
+func mergePreds(outer, branch []shape.Pred) []shape.Pred {
+	best := map[string]shape.Class{}
+	for _, p := range append(slices.Clone(outer), branch...) {
+		if c, ok := best[p.Path]; !ok || p.Class.Rank() > c.Rank() {
+			best[p.Path] = p.Class
+		}
+	}
+	out := make([]shape.Pred, 0, len(best))
+	for p, c := range best {
+		out = append(out, shape.Pred{Path: p, Class: c})
+	}
+	slices.SortFunc(out, func(a, b shape.Pred) int { return strings.Compare(a.Path, b.Path) })
+	return out
 }
 
 // IndexName is the name to create r with: MongoDB's default (a_1_b_-1), plus
