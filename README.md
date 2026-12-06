@@ -111,9 +111,11 @@ log took 15 s).
 
 ## How it works
 
-1. **Read** slow `find` and `aggregate` operations from the log (message id
-   51803) or `system.profile`. A `getMore` counts toward the query that opened
-   its cursor.
+1. **Read** slow operations from the log (message id 51803) or
+   `system.profile`: `find`, `aggregate`, update and delete statements
+   (including 8.0+ `bulkWrite`), `findAndModify`, `count` and `distinct`. A
+   `getMore` counts toward the query that opened its cursor. Inserts have no
+   filter; they are counted as write load only.
 2. **Normalize** each into a *query shape*: collection, the fields it filters
    on and how (`eq`, `in`, `range`, `other`), its sort and its collation.
    Values are dropped. A prefix regex (`/^abc/`) is a range; other regexes,
@@ -121,14 +123,16 @@ log took 15 s).
    MongoDB's own `queryHash` differs across versions for the same query, so it
    is kept only as a cross-reference.
 3. **Score** each shape. *Wasted reads* = `max(keysExamined, docsExamined) -
-   nReturned`, summed over executions. A count (`countDocuments`, or `$group` /
-   `$count` right after the `$match`) returns one number however many
-   documents match, so its waste is `docsExamined`: with the right index it
-   reads index keys only. Shapes under `--min-waste` per execution and without
+   nReturned`, summed over executions. For an update or delete, nReturned is
+   the documents it matched or deleted. A count (`count`, `countDocuments`, or
+   `$group` / `$count` right after the `$match`) or `distinct` returns little
+   however many documents match, so its waste is `docsExamined`: with the right
+   index it reads index keys only. Shapes under `--min-waste` per execution and without
    an in-memory sort are left alone.
 4. **Build an index** with MongoDB's
    [ESR guideline](https://www.mongodb.com/docs/manual/tutorial/equality-sort-range-guideline/):
-   equality fields (alphabetical), then sort fields, then range fields.
+   equality fields (alphabetical), then sort fields, then range fields. For
+   `distinct`, its key goes last, so the index alone answers it.
 5. **Check existing indexes.** If one already fits the shape, the report says
    "already indexed but still slow" instead of suggesting a duplicate. The
    index must have the query's collation (or, for a query without one, the
@@ -136,6 +140,9 @@ log took 15 s).
    default one may be taken by the same keys without the collation.
 6. **Merge.** Identical suggestions combine, and a shorter suggestion folds
    into a longer one that serves all its queries. Rank by total wasted reads.
+   On a collection that recorded at least as many writes as reads and already
+   has 5 or more indexes, the suggestion notes the write cost: every index
+   slows every insert, and every update of its fields.
 7. **Review existing indexes** (with `--uri`): redundant ones (a prefix of
    another index, or of a recommendation) and unused ones (`$indexStats`).
 
@@ -191,12 +198,10 @@ profile.
 - Collation defaults are global; a few locales (such as `fr_CA`) have their
   own, so a query naming such a locale may not match its existing index.
 
-Not in v0.1:
+Not supported:
 
 - `$or`, `$nor`, `$expr`, `$text`, `hint` and complex `$in` optimization
   (reported as "not analyzed")
-- `update`, `delete`, `findAndModify`, `count` and `distinct` filters (counted
-  as skipped)
 - multikey/array field subtleties
 - sharded clusters (mongos is rejected with an error)
 - any UI, daemon or automatic index changes
