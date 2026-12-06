@@ -26,3 +26,12 @@ scenario):
 - `R_regex_prefix` (`/^n1/`), `R_regex_ci` (`$regex` with `$options: "i"`)
 - `I_hint`: `hint({_id: 1})`
 - `K_count`: `countDocuments` (an aggregate with `$match` then `$group`)
+
+Write fixtures (database `m7`, all lines with a `W_` comment): `W_update`
+(updateMany), `W_upsert`, `W_update_hint` (hint and collation), `W_delete`,
+`W_fam_update` / `W_fam_remove` (findAndModify), `W_count` (count command),
+`W_distinct`, `W_insert`, and on 8.2 `W_bulkwrite` (an update and a delete
+statement). Updates and deletes appear twice: once per statement on `m7.ev`
+(`"type":"update"` / `"remove"`, 8.2 bulkWrite `"type":"msg"`) and once as the
+batch command on `m7.$cmd`. 6.0 and 7.0 log no `nreturned` for findAndModify,
+and 7.0 no `queryHash` for writes.

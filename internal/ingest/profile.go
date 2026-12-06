@@ -23,6 +23,8 @@ type profileDoc struct {
 	KeysExamined       int64         `bson:"keysExamined"`
 	DocsExamined       int64         `bson:"docsExamined"`
 	NReturned          int64         `bson:"nreturned"`
+	NMatched           int64         `bson:"nMatched"`
+	NDeleted           int64         `bson:"ndeleted"`
 	HasSortStage       bool          `bson:"hasSortStage"`
 	Millis             int64         `bson:"millis"`
 	QueryHash          string        `bson:"queryHash"`
@@ -42,7 +44,7 @@ func DecodeProfile(raw bson.Raw, st *Stats) (Op, bool) {
 	}
 	db, coll, ok := splitNS(p.NS)
 	if !ok {
-		st.skip("internal namespace")
+		st.skip(nsReason(p.NS))
 		return Op{}, false
 	}
 	if p.ErrCode != 0 {
@@ -80,9 +82,14 @@ func DecodeProfile(raw bson.Raw, st *Stats) (Op, bool) {
 		return Op{}, false
 	}
 	if reason := fromCommand(&op, cmd); reason != "" {
-		st.skip(reason)
+		if reason == errInsert {
+			st.insert(db, coll)
+		} else {
+			st.skip(reason)
+		}
 		return Op{}, false
 	}
+	written(&op, p.NMatched, p.NDeleted)
 	st.Used++
 	return op, true
 }
@@ -142,7 +149,7 @@ func ReadProfile(ctx context.Context, client *mongo.Client, dbs []string, st *St
 			ps.Level, ps.SlowMS, ps.SampleRate = level.Was, level.SlowMS, level.SampleRate
 		}
 
-		filter := bson.D{{Key: "op", Value: bson.D{{Key: "$in", Value: bson.A{"query", "command", "getmore"}}}}}
+		filter := bson.D{{Key: "op", Value: bson.D{{Key: "$in", Value: bson.A{"query", "command", "getmore", "update", "remove", "bulkWrite", "insert"}}}}}
 		cur, err := db.Collection("system.profile").Find(ctx, filter)
 		if err != nil {
 			return nil, fmt.Errorf("read %s.system.profile: %w", name, err)

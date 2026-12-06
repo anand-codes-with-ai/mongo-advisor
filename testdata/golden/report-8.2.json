@@ -6,15 +6,16 @@
     ],
     "index_source": "inferred from query plans in the log (only indexes some query used)",
     "first_seen": "2026-11-29T06:29:42.029Z",
-    "last_seen": "2026-12-06T11:39:46.423Z",
-    "operations": 17,
-    "records": 22,
-    "shapes": 15,
+    "last_seen": "2026-12-06T12:11:39.46Z",
+    "operations": 27,
+    "records": 38,
+    "shapes": 23,
     "not_analyzed_over_max_shapes": 0,
+    "insert_commands": 2,
     "skipped": {
-      "internal namespace": 1,
+      "command namespace ($cmd)": 4,
+      "internal namespace": 2,
       "truncated command": 1,
-      "unsupported command insert": 1,
       "view or time-series collection": 2
     },
     "profilers": [],
@@ -161,6 +162,103 @@
     },
     {
       "rank": 5,
+      "db": "m7",
+      "collection": "ev",
+      "keys": [
+        {
+          "field": "dev",
+          "direction": 1
+        },
+        {
+          "field": "kind",
+          "direction": 1
+        }
+      ],
+      "impact": 14943,
+      "executions": 5,
+      "examined": 14983,
+      "returned": 40,
+      "reasons": [
+        "COLLSCAN",
+        "examined 10x+ returned"
+      ],
+      "current_plans": [
+        "COLLSCAN"
+      ],
+      "shapes": [
+        "m7.ev delete {dev:eq,kind:eq}",
+        "m7.ev delete {dev:eq}",
+        "m7.ev update {dev:eq}"
+      ],
+      "notes": [],
+      "create_command": "db.getSiblingDB(\"m7\").getCollection(\"ev\").createIndex({ \"dev\": 1, \"kind\": 1 })"
+    },
+    {
+      "rank": 6,
+      "db": "m7",
+      "collection": "ev",
+      "keys": [
+        {
+          "field": "kind",
+          "direction": 1
+        },
+        {
+          "field": "dev",
+          "direction": 1
+        }
+      ],
+      "impact": 5980,
+      "executions": 2,
+      "examined": 5980,
+      "returned": 16,
+      "reasons": [
+        "COLLSCAN",
+        "count reads documents, not just index keys"
+      ],
+      "current_plans": [
+        "COLLSCAN"
+      ],
+      "shapes": [
+        "m7.ev distinct {kind:eq} key{dev}",
+        "m7.ev count {kind:eq}"
+      ],
+      "notes": [],
+      "create_command": "db.getSiblingDB(\"m7\").getCollection(\"ev\").createIndex({ \"kind\": 1, \"dev\": 1 })"
+    },
+    {
+      "rank": 7,
+      "db": "m7",
+      "collection": "ev",
+      "keys": [
+        {
+          "field": "dev",
+          "direction": 1
+        },
+        {
+          "field": "n",
+          "direction": -1
+        }
+      ],
+      "impact": 2990,
+      "executions": 1,
+      "examined": 2991,
+      "returned": 1,
+      "reasons": [
+        "COLLSCAN",
+        "examined 10x+ returned",
+        "in-memory sort"
+      ],
+      "current_plans": [
+        "COLLSCAN"
+      ],
+      "shapes": [
+        "m7.ev findAndModify {dev:eq} sort{n:-1}"
+      ],
+      "notes": [],
+      "create_command": "db.getSiblingDB(\"m7\").getCollection(\"ev\").createIndex({ \"dev\": 1, \"n\": -1 })"
+    },
+    {
+      "rank": 8,
       "db": "m6",
       "collection": "items",
       "keys": [
@@ -187,7 +285,7 @@
       "create_command": "db.getSiblingDB(\"m6\").getCollection(\"items\").createIndex({ \"a\": 1 })"
     },
     {
-      "rank": 6,
+      "rank": 9,
       "db": "m6",
       "collection": "items",
       "keys": [
@@ -218,7 +316,7 @@
       "create_command": "db.getSiblingDB(\"m6\").getCollection(\"items\").createIndex({ \"s\": 1 }, { name: \"s_1_en_strength_2\", collation: {\"locale\":\"en\",\"strength\":2} })"
     },
     {
-      "rank": 7,
+      "rank": 10,
       "db": "m6",
       "collection": "names",
       "keys": [
@@ -256,9 +354,14 @@
       "shape": "m6.items find unsupported(hint)",
       "executions": 1,
       "wasted_reads": 903
+    },
+    {
+      "shape": "m7.ev update unsupported(hint)",
+      "executions": 1,
+      "wasted_reads": 8
     }
   ],
-  "efficient_shapes": 4,
+  "efficient_shapes": 5,
   "index_review": null,
   "index_review_skipped": "needs --uri (listIndexes and $indexStats on every member)."
 }

@@ -43,11 +43,12 @@ type SortKey struct {
 type Shape struct {
 	Key         string
 	DB, Coll    string
-	Cmd         string    // "find" or "aggregate"
+	Cmd         string    // as ingest.Op.Cmd
 	Preds       []Pred    // sorted by Path
 	Sort        []SortKey // in sort order
 	Collation   string    // ingest.CollationKey; "" for none
-	CountLike   bool      // returns a count or groups, not the matched documents
+	CountLike   bool      // returns a count, groups or distinct values, not the matched documents
+	DistinctKey string    // distinct only: the field whose values it returns
 	Unsupported string    // non-empty: why no index can be recommended
 	Stats
 }
@@ -68,7 +69,8 @@ type Stats struct {
 
 // Normalize returns the shape of op, without stats.
 func Normalize(op ingest.Op) Shape {
-	s := Shape{DB: op.DB, Coll: op.Coll, Cmd: op.Cmd, Collation: op.Collation}
+	s := Shape{DB: op.DB, Coll: op.Coll, Cmd: op.Cmd, Collation: op.Collation, DistinctKey: op.DistinctKey}
+	s.CountLike = op.Cmd == "count" || op.Cmd == "distinct"
 	filter, sortD := op.Filter, op.Sort
 	if op.Cmd == "aggregate" {
 		var reason string
@@ -367,7 +369,10 @@ func key(s Shape) string {
 	if s.Collation != "" {
 		fmt.Fprintf(&b, " collation%s", s.Collation)
 	}
-	if s.CountLike {
+	if s.DistinctKey != "" {
+		fmt.Fprintf(&b, " key{%s}", s.DistinctKey)
+	}
+	if s.CountLike && s.Cmd == "aggregate" {
 		b.WriteString(" count")
 	}
 	return b.String()

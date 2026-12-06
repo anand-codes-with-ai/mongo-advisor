@@ -15,12 +15,14 @@ Limits of this data:
 
 ## Recommended indexes (1)
 
-| # | Collection | Index | Impact (wasted reads) | Executions | Examined per returned | Why | Current plan |
+| # | Collection | Index | Impact (wasted reads) | Executions | Examined per result | Why | Current plan |
 |---|---|---|---:|---:|---:|---|---|
 | 1 | `shop.orders` | `{ status: 1, date: -1 }` | 1000 | 10 | 0 | COLLSCAN | - |
 
-Impact is the reads beyond what the queries returned, summed over the
-executions seen. It is a ranking, not a guaranteed saving.
+Impact is the reads beyond what the operations needed, summed over the
+executions seen: beyond the documents returned (find, aggregate), matched
+(update) or deleted (delete). A count or distinct needs no document reads
+at all with the right index. Impact is a ranking, not a guaranteed saving.
 
 **1.** `shop.orders` `{ status: 1, date: -1 }` serves:
 

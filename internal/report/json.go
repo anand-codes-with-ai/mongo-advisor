@@ -35,6 +35,7 @@ type jsonInput struct {
 	Records     int            `json:"records"`
 	Shapes      int            `json:"shapes"`
 	Dropped     int64          `json:"not_analyzed_over_max_shapes"`
+	Inserts     int            `json:"insert_commands"` // write load only
 	Skipped     map[string]int `json:"skipped"`
 	Profilers   []jsonProfiler `json:"profilers"`
 	Options     jsonOptions    `json:"options"`
@@ -166,6 +167,7 @@ func JSON(w io.Writer, in Input) error {
 			Records:     in.Stats.Records,
 			Shapes:      len(in.Shapes),
 			Dropped:     in.Dropped,
+			Inserts:     inserts(in.Stats),
 			Skipped:     map[string]int{},
 			Profilers:   []jsonProfiler{},
 			Options:     jsonOptions{in.Options.MinWaste, int64(in.Options.MinWindow / time.Second)},

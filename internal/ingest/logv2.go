@@ -37,6 +37,8 @@ type logAttr struct {
 	KeysExamined       int64         `bson:"keysExamined"`
 	DocsExamined       int64         `bson:"docsExamined"`
 	NReturned          int64         `bson:"nreturned"`
+	NMatched           int64         `bson:"nMatched"`
+	NDeleted           int64         `bson:"ndeleted"`
 	HasSortStage       bool          `bson:"hasSortStage"`
 	DurationMillis     int64         `bson:"durationMillis"`
 	QueryHash          string        `bson:"queryHash"`
@@ -164,7 +166,7 @@ func parseSlowQuery(line []byte, st *Stats) (Op, bool) {
 	a := l.Attr
 	db, coll, ok := splitNS(a.NS)
 	if !ok {
-		st.skip("internal namespace")
+		st.skip(nsReason(a.NS))
 		return Op{}, false
 	}
 	if l.Truncated != nil {
@@ -211,9 +213,14 @@ func parseSlowQuery(line []byte, st *Stats) (Op, bool) {
 		cmdD = a.OriginatingCommand
 	}
 	if reason := fromCommand(&op, cmdD); reason != "" {
-		st.skip(reason)
+		if reason == errInsert {
+			st.insert(db, coll)
+		} else {
+			st.skip(reason)
+		}
 		return Op{}, false
 	}
+	written(&op, a.NMatched, a.NDeleted)
 	st.Used++
 	return op, true
 }

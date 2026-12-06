@@ -11,3 +11,7 @@ first document per scenario plus every `G_getmore` entry. Extra cases:
 
 Added for v0.2: the same `V_`, `S_`, `L_`, `R_`, `I_` and `K_` scenarios as
 `../logv2/README.md`, first document per scenario.
+
+Write fixtures: the same `W_` scenarios as `../logv2/README.md`, all documents
+(`op` `update`, `remove`, `insert`, `command`, and on 8.2 `bulkWrite`). The
+profiler has no batch-command entry.
