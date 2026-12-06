@@ -103,6 +103,11 @@ func TestIndexReviewGolden(t *testing.T) {
 	}
 	checkGolden(t, "report-index-review.md", buf.Bytes())
 	checkJSONGolden(t, "report-index-review.json", in)
+	buf.Reset()
+	if err := Script(&buf, in); err != nil {
+		t.Fatal(err)
+	}
+	checkGolden(t, "report-index-review.js", buf.Bytes())
 
 	// With a member unreadable, nothing may be called unused.
 	stats.Members[1].Err = "connection refused"
