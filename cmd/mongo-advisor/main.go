@@ -9,7 +9,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -54,7 +56,9 @@ const usage = `Usage:
   mongo-advisor scan --uri URI [--db NAME]... [flags]
   mongo-advisor scan --log FILE [--log FILE]... [--uri URI] [flags]
 
-Flags: --min-waste N, --format markdown|json, --out FILE. See scan -h.
+Logs: a file, directory, glob or - (stdin); gzip ok. The URI may come from
+$MONGODB_URI. Flags: --since, --until, --min-waste N, --fail-on N,
+--format markdown|json|script, --out FILE. See scan -h.
   mongo-advisor version
 `
 
@@ -62,7 +66,8 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-// run returns the process exit code: 0 ok, 1 runtime error, 2 usage error.
+// run returns the process exit code: 0 ok, 1 runtime error, 2 usage error,
+// 3 a recommendation reached --fail-on.
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprint(stderr, usage)
@@ -95,13 +100,16 @@ func scan(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var logs, dbs list
-	uri := fs.String("uri", "", "MongoDB connection URI: reads system.profile, or with --log only lists indexes")
-	fs.Var(&logs, "log", "mongod logv2 file to analyze, .gz ok (repeatable)")
+	uri := fs.String("uri", "", "MongoDB connection URI: reads system.profile, or with --log only lists indexes (default: $MONGODB_URI)")
+	fs.Var(&logs, "log", "mongod logv2 file, directory, glob or - for stdin; gzip ok (repeatable)")
 	fs.Var(&dbs, "db", "database whose system.profile to read (repeatable; default: all with profiling on)")
+	since := fs.String("since", "", "only operations at or after this time: RFC 3339 (2026-12-01T09:00:00Z) or a duration ago (24h)")
+	until := fs.String("until", "", "only operations before this time: RFC 3339 or a duration ago")
 	minWaste := fs.Int64("min-waste", analyze.DefaultOptions.MinWaste, "recommend for shapes averaging at least this many wasted reads per execution")
 	minWindow := fs.Duration("min-window", analyze.DefaultOptions.MinWindow, "with --uri: index usage observed for less than this on any member is 'not enough data', not unused")
 	maxShapes := fs.Int("max-shapes", 50000, "analyze at most this many distinct query shapes; operations of further new shapes are counted, not analyzed (0: no cap)")
-	format := fs.String("format", "markdown", "output format: markdown or json")
+	failOn := fs.Int64("fail-on", 0, "exit 3 if a recommendation has at least this impact (0: never), e.g. to fail a CI job")
+	format := fs.String("format", "markdown", "output format: markdown, json, or script (mongosh commands only)")
 	out := fs.String("out", "", "write report to FILE instead of stdout")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -109,34 +117,53 @@ func scan(args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
+	if *uri == "" {
+		*uri = os.Getenv("MONGODB_URI") // keeps the password out of shell history and ps
+	}
+	src := source{uri: *uri, dbs: dbs, maxShapes: *maxShapes}
+	var err error
+	now := time.Now()
+	if src.since, err = parseWhen(*since, now); err != nil {
+		fmt.Fprintln(stderr, "--since:", err)
+		return 2
+	}
+	if src.until, err = parseWhen(*until, now); err != nil {
+		fmt.Fprintln(stderr, "--until:", err)
+		return 2
+	}
+	render := map[string]func(io.Writer, report.Input) error{
+		"markdown": report.Markdown, "json": report.JSON, "script": report.Script}[*format]
 	switch {
 	case fs.NArg() > 0:
 		fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
 		return 2
 	case *uri == "" && len(logs) == 0:
-		fmt.Fprintln(stderr, "--uri or --log is required")
+		fmt.Fprintln(stderr, "--uri (or $MONGODB_URI) or --log is required")
 		return 2
 	case len(dbs) > 0 && (*uri == "" || len(logs) > 0):
 		fmt.Fprintln(stderr, "--db only applies when reading system.profile (--uri without --log)")
 		return 2
-	case *minWaste < 0 || *minWindow < 0 || *maxShapes < 0:
-		fmt.Fprintln(stderr, "--min-waste, --min-window and --max-shapes must be >= 0")
+	case *minWaste < 0 || *minWindow < 0 || *maxShapes < 0 || *failOn < 0:
+		fmt.Fprintln(stderr, "--min-waste, --min-window, --max-shapes and --fail-on must be >= 0")
 		return 2
-	case *format != "markdown" && *format != "json":
-		fmt.Fprintf(stderr, "invalid --format %q: want markdown or json\n", *format)
+	case render == nil:
+		fmt.Fprintf(stderr, "invalid --format %q: want markdown, json or script\n", *format)
+		return 2
+	case !src.since.IsZero() && !src.until.IsZero() && !src.since.Before(src.until):
+		fmt.Fprintln(stderr, "--since must be before --until")
+		return 2
+	}
+	if src.logs, err = expandLogs(logs); err != nil {
+		fmt.Fprintln(stderr, "scan:", err)
 		return 2
 	}
 
-	in, err := collect(*uri, logs, dbs, *maxShapes, analyze.Options{MinWaste: *minWaste, MinWindow: *minWindow})
+	in, err := collect(src, analyze.Options{MinWaste: *minWaste, MinWindow: *minWindow})
 	if err != nil {
-		fmt.Fprintln(stderr, "scan:", err)
+		fmt.Fprintln(stderr, "scan:", redact(err.Error(), *uri))
 		return 1
 	}
 	var buf bytes.Buffer
-	render := report.Markdown
-	if *format == "json" {
-		render = report.JSON
-	}
 	if err := render(&buf, in); err != nil {
 		fmt.Fprintln(stderr, "scan:", err)
 		return 1
@@ -150,15 +177,116 @@ func scan(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "scan:", err)
 		return 1
 	}
+	if recs := in.Result.Recommendations; *failOn > 0 && len(recs) > 0 && recs[0].Impact >= *failOn {
+		fmt.Fprintf(stderr, "scan: top recommendation impact %d >= --fail-on %d\n", recs[0].Impact, *failOn)
+		return 3
+	}
 	return 0
+}
+
+// parseWhen parses an RFC 3339 time or a duration before now; "" is zero.
+func parseWhen(s string, now time.Time) (time.Time, error) {
+	if s == "" {
+		return time.Time{}, nil
+	}
+	if d, err := time.ParseDuration(s); err == nil {
+		return now.Add(-d), nil
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%q is neither RFC 3339 (2026-12-01T09:00:00Z) nor a duration (24h)", s)
+	}
+	return t, nil
+}
+
+// expandLogs turns directories (their files, sorted) and globs into files.
+// "-" is stdin and may appear once.
+func expandLogs(args []string) ([]string, error) {
+	var out []string
+	stdin := 0
+	for _, a := range args {
+		switch {
+		case a == "-":
+			stdin++
+			out = append(out, a)
+		case strings.ContainsAny(a, "*?["):
+			m, err := filepath.Glob(a)
+			if err != nil || len(m) == 0 {
+				return nil, fmt.Errorf("--log %s: no files match", a)
+			}
+			out = append(out, m...)
+		default:
+			fi, err := os.Stat(a)
+			if err != nil || !fi.IsDir() {
+				out = append(out, a) // a missing file fails when read, with its error
+				continue
+			}
+			entries, err := os.ReadDir(a)
+			if err != nil {
+				return nil, err
+			}
+			n := len(out)
+			for _, e := range entries {
+				if e.Type().IsRegular() {
+					out = append(out, filepath.Join(a, e.Name()))
+				}
+			}
+			if len(out) == n {
+				return nil, fmt.Errorf("--log %s: no files in directory", a)
+			}
+		}
+	}
+	if stdin > 1 {
+		return nil, errors.New("--log - (stdin) can be given once")
+	}
+	return out, nil
+}
+
+// redact hides the URI password in msg: driver errors may quote the URI.
+func redact(msg, uri string) string {
+	_, rest, ok := strings.Cut(uri, "://")
+	if !ok {
+		return msg
+	}
+	userinfo, _, ok := strings.Cut(rest, "@")
+	if !ok {
+		return msg
+	}
+	_, pw, ok := strings.Cut(userinfo, ":")
+	if !ok || pw == "" {
+		return msg
+	}
+	msg = strings.ReplaceAll(msg, pw, "xxxxx")
+	if dec, err := url.QueryUnescape(pw); err == nil && dec != pw {
+		msg = strings.ReplaceAll(msg, dec, "xxxxx")
+	}
+	return msg
+}
+
+// source is what to read: logs, or system.profile through uri, optionally
+// limited to a time window.
+type source struct {
+	uri          string
+	logs, dbs    []string
+	maxShapes    int
+	since, until time.Time // zero: unbounded
 }
 
 // collect reads the workload, existing indexes and runs the analysis. With
 // logs, uri (if set) is only used to list indexes.
-func collect(uri string, logs, dbs []string, maxShapes int, opts analyze.Options) (report.Input, error) {
+func collect(src source, opts analyze.Options) (report.Input, error) {
 	ctx := context.Background()
 	in := report.Input{Options: opts}
-	g := shape.Grouper{Max: maxShapes}
+	g := shape.Grouper{Max: src.maxShapes}
+	uri, logs, dbs := src.uri, src.logs, src.dbs
+	outside := 0
+	add := func(op ingest.Op) {
+		if !op.Time.IsZero() && ((!src.since.IsZero() && op.Time.Before(src.since)) || (!src.until.IsZero() && !op.Time.Before(src.until))) {
+			outside++
+			return
+		}
+		g.Add(op)
+	}
 
 	var client *mongo.Client
 	if uri != "" {
@@ -172,21 +300,32 @@ func collect(uri string, logs, dbs []string, maxShapes int, opts analyze.Options
 
 	if len(logs) > 0 {
 		for _, p := range logs {
-			if err := readLog(p, &in.Stats, g.Add); err != nil {
+			if err := readLog(p, &in.Stats, add); err != nil {
 				return in, err
 			}
-			in.Sources = append(in.Sources, "log "+p)
+			name := p
+			if p == "-" {
+				name = "stdin"
+			}
+			in.Sources = append(in.Sources, "log "+name)
 		}
 	} else {
 		// No overall timeout: a large system.profile may take a while.
 		var err error
-		in.Profiles, err = ingest.ReadProfile(ctx, client, dbs, &in.Stats, g.Add)
+		in.Profiles, err = ingest.ReadProfile(ctx, client, dbs, &in.Stats, add)
 		if err != nil {
 			return in, err
 		}
 		in.Sources = append(in.Sources, "system.profile on the connected node")
 	}
 	in.Shapes, in.Dropped = g.Shapes(), g.Dropped
+	if outside > 0 {
+		in.Stats.Used -= outside
+		if in.Stats.Skipped == nil {
+			in.Stats.Skipped = map[string]int{}
+		}
+		in.Stats.Skipped["outside --since/--until"] = outside
+	}
 
 	inferred := analyze.InferIndexes(in.Shapes)
 	existing := inferred

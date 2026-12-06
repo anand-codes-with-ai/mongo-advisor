@@ -71,10 +71,7 @@ func Markdown(w io.Writer, in Input) error {
 			"index on a large collection takes time and I/O: plan it (rolling builds on\n" +
 			"replica sets), and check the new plan with `explain()` afterwards. Every index\n" +
 			"also slows writes to its collection.\n\n```js\n")
-		for i, rec := range r.Recommendations {
-			fmt.Fprintf(b, "// %d. impact %d\n", i+1, rec.Impact)
-			fmt.Fprintln(b, createCommand(rec))
-		}
+		writeCreates(b, r.Recommendations)
 		b.WriteString("```\n\n")
 	}
 
@@ -333,6 +330,19 @@ func writeDropCommands(b *strings.Builder, f *analyze.IndexFindings) {
 	b.WriteString("### Drop commands\n\n")
 	b.WriteString("Commented out on purpose. Hide first (reversible with `unhideIndex`), watch\n" +
 		"for slower queries for a while, then drop.\n\n```js\n")
+	writeDrops(b, drops)
+	b.WriteString("```\n")
+}
+
+func writeCreates(b *strings.Builder, recs []analyze.Recommendation) {
+	for i, rec := range recs {
+		fmt.Fprintf(b, "// %d. impact %d\n", i+1, rec.Impact)
+		fmt.Fprintln(b, createCommand(rec))
+	}
+}
+
+// writeDrops writes drop commands commented out: hide first, then drop.
+func writeDrops(b *strings.Builder, drops []drop) {
 	for _, d := range drops {
 		fmt.Fprintf(b, "// %s.%s %s: %s\n", d.db, d.coll, d.ix.Name, d.why)
 		if !d.ix.Hidden {
@@ -340,7 +350,6 @@ func writeDropCommands(b *strings.Builder, f *analyze.IndexFindings) {
 		}
 		fmt.Fprintf(b, "// %s\n", indexCommand(d.db, d.coll, "dropIndex", d.ix.Name))
 	}
-	b.WriteString("```\n")
 }
 
 func ixName(ix ingest.Index) string {
