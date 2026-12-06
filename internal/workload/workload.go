@@ -94,6 +94,27 @@ var Scenarios = []Scenario{
 		},
 	},
 	{
+		Name:   "I_count",
+		Expect: "orders: countDocuments COLLSCAN; served by A+D's {customerId: 1, status: 1} as a COUNT_SCAN (no documents read)",
+		run: func(ctx context.Context, db *mongo.Database, r *rand.Rand) error {
+			_, err := db.Collection("orders").CountDocuments(ctx, bson.D{{Key: "customerId", Value: r.IntN(numCustomer)}},
+				options.Count().SetComment("I_count"))
+			return err
+		},
+	},
+	{
+		Name:   "J_collation",
+		Expect: "users: case-insensitive lookup; {username: 1} has the simple collation so cannot serve it; create {username: 1} with the query's collation",
+		run: func(ctx context.Context, db *mongo.Database, r *rand.Rand) error {
+			cur, err := db.Collection("users").Find(ctx, bson.D{{Key: "username", Value: fmt.Sprintf("USER%d", r.IntN(numUsers))}},
+				options.Find().SetComment("J_collation").SetCollation(&options.Collation{Locale: "en", Strength: 2}))
+			if err != nil {
+				return err
+			}
+			return drain(ctx, cur)
+		},
+	},
+	{
 		Name:   "H_well_indexed",
 		Expect: "users: no recommendation (negative control)",
 		run: func(ctx context.Context, db *mongo.Database, r *rand.Rand) error {

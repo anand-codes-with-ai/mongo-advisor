@@ -46,7 +46,7 @@ func TestIndexReview(t *testing.T) {
 		t.Helper()
 		var got map[string]string
 		for range 50 {
-			in, err := collect(uri, nil, []string{workload.DB}, opts)
+			in, err := collect(uri, nil, []string{workload.DB}, 0, opts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -79,7 +79,7 @@ func TestIndexReview(t *testing.T) {
 	t.Logf("findings: %v", got)
 
 	// The JSON output carries the same review.
-	in, err := collect(uri, nil, []string{workload.DB}, noWindow)
+	in, err := collect(uri, nil, []string{workload.DB}, 0, noWindow)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func TestIndexReview(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = cur.Close(ctx)
-	in, err = collect(uri, nil, []string{workload.DB}, noWindow)
+	in, err = collect(uri, nil, []string{workload.DB}, 0, noWindow)
 	if err != nil {
 		t.Fatal(err)
 	}

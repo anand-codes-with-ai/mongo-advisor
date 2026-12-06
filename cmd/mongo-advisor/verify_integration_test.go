@@ -41,20 +41,21 @@ func TestRecommendationsFixWorkload(t *testing.T) {
 	if err := workload.Run(ctx, client); err != nil {
 		t.Fatal(err)
 	}
-	before, err := collect(uri, nil, []string{workload.DB}, analyze.DefaultOptions)
+	before, err := collect(uri, nil, []string{workload.DB}, 0, analyze.DefaultOptions)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	var got []string
 	for _, r := range before.Result.Recommendations {
-		got = append(got, r.Coll+" "+ingest.KeysString(r.Keys))
+		got = append(got, r.Coll+" "+ingest.KeysString(r.Keys)+" "+r.Collation)
 	}
 	want := []string{
-		"orders { customerId: 1, status: 1 }",           // A + D
-		"orders { region: 1, createdAt: 1 }",            // C
-		"orders { region: 1, status: 1, total: -1 }",    // E
-		"orders { status: 1, createdAt: -1, total: 1 }", // B
+		"orders { customerId: 1, status: 1 } ",               // A + D + I_count
+		"orders { region: 1, createdAt: 1 } ",                // C
+		"orders { region: 1, status: 1, total: -1 } ",        // E
+		"orders { status: 1, createdAt: -1, total: 1 } ",     // B
+		`users { username: 1 } {"locale":"en","strength":2}`, // J_collation
 	}
 	slices.Sort(got)
 	if !slices.Equal(got, want) {
@@ -66,7 +67,16 @@ func TestRecommendationsFixWorkload(t *testing.T) {
 		for _, k := range r.Keys {
 			keys = append(keys, bson.E{Key: k.Path, Value: k.Dir})
 		}
-		if _, err := client.Database(r.DB).Collection(r.Coll).Indexes().CreateOne(ctx, mongo.IndexModel{Keys: keys}); err != nil {
+		spec := bson.D{{Key: "key", Value: keys}, {Key: "name", Value: analyze.IndexName(r)}}
+		if r.Collation != "" {
+			var c bson.D
+			if err := bson.UnmarshalExtJSON([]byte(r.Collation), false, &c); err != nil {
+				t.Fatal(err)
+			}
+			spec = append(spec, bson.E{Key: "collation", Value: c})
+		}
+		cmd := bson.D{{Key: "createIndexes", Value: r.Coll}, {Key: "indexes", Value: bson.A{spec}}}
+		if err := client.Database(r.DB).RunCommand(ctx, cmd).Err(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -76,7 +86,7 @@ func TestRecommendationsFixWorkload(t *testing.T) {
 	if err := workload.Run(ctx, client); err != nil {
 		t.Fatal(err)
 	}
-	after, err := collect(uri, nil, []string{workload.DB}, analyze.DefaultOptions)
+	after, err := collect(uri, nil, []string{workload.DB}, 0, analyze.DefaultOptions)
 	if err != nil {
 		t.Fatal(err)
 	}
