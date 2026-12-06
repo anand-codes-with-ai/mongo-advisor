@@ -23,6 +23,34 @@ archives:
         formats: [zip]
     files: [LICENSE, README.md]
 
+# Linux packages: the static binary in /usr/bin, no dependencies.
+nfpms:
+  - file_name_template: "{{ .ConventionalFileName }}"
+    formats: [deb, rpm]
+    homepage: https://github.com/anand-codes-with-ai/mongo-advisor
+    maintainer: Anand Singh <https://github.com/anand-codes-with-ai>
+    description: Index advisor for self-hosted MongoDB. Reads the profiler or the slow query log and recommends indexes to create and drop.
+    license: Apache-2.0
+    contents:
+      - src: LICENSE
+        dst: /usr/share/doc/mongo-advisor/LICENSE
+
+# Multi-arch image on GitHub Container Registry (Dockerfile). The release
+# workflow logs in; snapshots build without pushing.
+dockers_v2:
+  - images: [ghcr.io/anand-codes-with-ai/mongo-advisor]
+    tags:
+      - "{{ .Version }}"
+      - '{{ if not .Prerelease }}latest{{ end }}'
+    platforms: [linux/amd64, linux/arm64]
+    labels:
+      org.opencontainers.image.title: mongo-advisor
+      org.opencontainers.image.description: Index advisor for self-hosted MongoDB
+      org.opencontainers.image.source: https://github.com/anand-codes-with-ai/mongo-advisor
+      org.opencontainers.image.licenses: Apache-2.0
+      org.opencontainers.image.version: "{{ .Version }}"
+      org.opencontainers.image.revision: "{{ .FullCommit }}"
+
 checksum:
   name_template: checksums.txt
 
