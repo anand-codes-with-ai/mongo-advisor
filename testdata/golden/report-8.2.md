@@ -114,17 +114,16 @@ db.getSiblingDB("m6").getCollection("items").createIndex({ "s": 1 }, { name: "s_
 db.getSiblingDB("m6").getCollection("names").createIndex({ "name": 1 })
 ```
 
-## Not analyzed (3)
+## Not analyzed (2)
 
 No index is suggested for these shapes; the reason is in parentheses.
 
 | Shape | Executions | Wasted reads |
 |---|---:|---:|
-| `advisor_test.orders find unsupported($or)` | 1 | 15 |
 | `m6.items find unsupported(hint)` | 1 | 903 |
 | `m7.ev update unsupported(hint)` | 1 | 8 |
 
-5 other shapes read under 100 wasted documents per execution with no in-memory sort.
+6 other shapes read under 100 wasted documents per execution with no in-memory sort.
 
 ## Existing index review
 
