@@ -51,8 +51,8 @@ func TestRecommendationsFixWorkload(t *testing.T) {
 		got = append(got, r.Coll+" "+ingest.KeysString(r.Keys)+" "+r.Collation)
 	}
 	want := []string{
-		"orders { customerId: 1, status: 1 } ",               // A + D + I_count
-		"orders { region: 1, createdAt: 1 } ",                // C
+		"orders { customerId: 1, status: 1 } ",               // A + D + I_count + P_or branch
+		"orders { region: 1, createdAt: 1 } ",                // C + P_or branch
 		"orders { region: 1, status: 1, total: -1 } ",        // E
 		"orders { status: 1, createdAt: -1, total: 1 } ",     // B
 		`users { username: 1 } {"locale":"en","strength":2}`, // J_collation
