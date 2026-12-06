@@ -31,18 +31,34 @@ go install github.com/anand-codes-with-ai/mongo-advisor/cmd/mongo-advisor@latest
 ## Quick start
 
 ```sh
-# Offline: analyze slow-query logs (rotated and .gz files are fine)
-mongo-advisor scan --log /var/log/mongodb/mongod.log --log mongod.log.1.gz
+# Offline: analyze slow-query logs. A file, a directory (all its files), a
+# glob or - for stdin; rotated and gzip files are fine.
+mongo-advisor scan --log /var/log/mongodb/
 
-# Live: read system.profile, list indexes, and review index usage on every member
-mongo-advisor scan --uri 'mongodb://advisor:...@db1,db2,db3/?replicaSet=rs0'
+# From a container or a pod (timestamp prefixes are fine)
+docker logs mongo 2>&1 | mongo-advisor scan --log -
+kubectl logs mongo-0 --since=24h | mongo-advisor scan --log -
+
+# Live: read system.profile, list indexes, and review index usage on every member.
+# The URI may come from $MONGODB_URI, keeping the password out of shell history.
+export MONGODB_URI='mongodb://advisor:...@db1,db2,db3/?replicaSet=rs0'
+mongo-advisor scan
 
 # Both: the workload from logs, index facts from the connection
 mongo-advisor scan --log mongod.log --uri 'mongodb://...'
 
-# Machine-readable
+# Only the incident window
+mongo-advisor scan --log mongod.log --since 2026-12-01T09:00:00Z --until 2026-12-01T11:00:00Z
+
+# A mongosh script to review and run; or JSON for tooling
+mongo-advisor scan --log mongod.log --format script --out indexes.js
 mongo-advisor scan --log mongod.log --format json --out report.json
+
+# In CI: exit 3 when a recommendation reaches an impact
+mongo-advisor scan --log mongod.log --fail-on 100000
 ```
+
+With `$MONGODB_URI` set, `--log` scans also connect, to list indexes.
 
 Only operations slower than `slowms` reach the log or the profiler. For a short
 analysis window you can lower the threshold, for example
@@ -50,13 +66,15 @@ analysis window you can lower the threshold, for example
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--log FILE` | | logv2 file to analyze, repeatable, `.gz` ok |
-| `--uri URI` | | connection: reads `system.profile` (without `--log`), lists indexes, reviews index usage |
+| `--log PATH` | | logv2 file, directory, glob or `-` (stdin); gzip ok; repeatable |
+| `--uri URI` | `$MONGODB_URI` | connection: reads `system.profile` (without `--log`), lists indexes, reviews index usage |
+| `--since T`, `--until T` | | only operations in this window: RFC 3339 time or a duration ago (`24h`) |
 | `--db NAME` | all with profiling on | databases to read, repeatable (with `--uri` alone) |
 | `--min-waste N` | 100 | recommend only for queries averaging at least N wasted reads per execution (or any in-memory sort) |
 | `--min-window D` | `168h` | index usage observed for less than this on any member is "not enough data", never "unused" |
 | `--max-shapes N` | 50000 | analyze at most N distinct query shapes; operations of further new shapes are counted, not analyzed (0: no cap) |
-| `--format` | `markdown` | `markdown` or `json` |
+| `--format` | `markdown` | `markdown`, `json`, or `script` (mongosh commands only; drops commented out) |
+| `--fail-on N` | 0 (off) | exit 3 when a recommendation's impact is at least N |
 | `--out FILE` | stdout | write the report to a file |
 
 ## Example
