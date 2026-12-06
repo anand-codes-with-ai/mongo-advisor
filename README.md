@@ -20,13 +20,33 @@ self-hosted replica sets and standalone servers.
 
 ## Install
 
-Download a binary for Linux, macOS or Windows (amd64/arm64) from the
-[releases page](https://github.com/anand-codes-with-ai/mongo-advisor/releases),
-or build it with Go 1.25+:
+One static binary, no dependencies. Pick one:
 
-```sh
-go install github.com/anand-codes-with-ai/mongo-advisor/cmd/mongo-advisor@latest
-```
+- **Binary** for Linux, macOS or Windows (amd64/arm64) from the
+  [releases page](https://github.com/anand-codes-with-ai/mongo-advisor/releases).
+  Check it against `checksums.txt`.
+- **Debian/Ubuntu or RHEL/Rocky/Fedora:** the `.deb` or `.rpm` from the same
+  page, then `sudo apt install ./mongo-advisor_*.deb` or
+  `sudo dnf install ./mongo-advisor-*.rpm`.
+- **Docker** (linux/amd64, linux/arm64; distroless, non-root):
+
+  ```sh
+  docker run --rm ghcr.io/anand-codes-with-ai/mongo-advisor scan --uri "$MONGODB_URI"
+  # a log through stdin
+  docker logs my-mongod 2>&1 | docker run --rm -i ghcr.io/anand-codes-with-ai/mongo-advisor scan --log -
+  # a log file on the host
+  docker run --rm -v /var/log/mongodb:/logs:ro ghcr.io/anand-codes-with-ai/mongo-advisor scan --log /logs
+  ```
+
+  To reach a mongod on the Docker host, use `host.docker.internal` (Docker
+  Desktop) or `--network host` (Linux). The image runs as user 65532; mongod
+  logs are often readable only by their owner, so add `--user 0` to the
+  mounted-log command if it reports "permission denied".
+- **Go 1.25+:**
+
+  ```sh
+  go install github.com/anand-codes-with-ai/mongo-advisor/cmd/mongo-advisor@latest
+  ```
 
 ## Quick start
 
@@ -111,17 +131,26 @@ query shapes it could not analyze.
 ## Results on the test workload
 
 The integration test runs the workload, applies exactly the recommended
-indexes, runs the workload again and measures. Collections: 200,000 orders and
-20,000 users. Each query shape runs 50 times. Measured in CI (GitHub-hosted
-Ubuntu runner), from `system.profile`:
+indexes, runs the workload again and measures. Collections: 200,000 orders,
+20,000 users and 50,000 events. Each query shape runs 50 times. Measured in CI
+(GitHub-hosted Ubuntu runner), from `system.profile`. "Examined" is the larger
+of keys and documents examined.
 
-| Query shape | Docs examined per execution | ms per execution, before (6.0 / 7.0 / 8.0) | after |
+| Query shape | Examined per execution | ms per execution, before (6.0 / 7.0 / 8.0) | after |
 |---|---|---|---|
-| `find {customerId:eq}` | 200,000 → 21 | 95.7 / 95.7 / 51.8 | < 1 |
-| `find {customerId:eq,status:eq}` | 40,022 → 3 | 58.5 / 54.4 / 35.1 | < 1 |
-| `find {region:eq} sort{createdAt:1}` | 49,977 → 20 | 64.8 / 68.1 / 45.9 | < 1 |
-| `aggregate {region:eq,status:eq} sort{total:-1}` | 40,015 → 10 | 59.6 / 61.1 / 40.4 | < 1 |
-| `find {status:eq,total:range} sort{createdAt:-1}` | 40,003 → 90 | 56.7 / 63.5 / 40.8 | < 1 |
+| `orders find {customerId:eq}` | 200,000 → 21 | 62.3 / 87.3 / 91.8 | < 1 |
+| `orders find {customerId:eq,status:eq}` | 40,022 → 3 | 43.8 / 54.6 / 50.4 | < 1 |
+| `orders find {region:eq} sort{createdAt:1}` | 49,977 → 20 | 53.2 / 65.0 / 59.2 | < 1 |
+| `orders find {status:eq,total:range} sort{createdAt:-1}` | 40,003 → 90 | 47.3 / 57.4 / 53.1 | < 1 |
+| `orders aggregate {region:eq,status:eq} sort{total:-1}` | 40,015 → 10 | 49.8 / 72.0 / 54.9 | < 1 |
+| `orders aggregate {customerId:eq} count` (`countDocuments`) | 200,000 → 20 (COUNT_SCAN) | 62.7 / 85.9 / 55.3 | < 1 |
+| `orders find` with `$or` of two branches | 200,000 → 667 (one index per branch) | 90.1 / 118.1 / 147.5 | 1.1 |
+| `users find {username:eq}` with a case-insensitive collation | 20,000 → 1 | 7.3 / 10.9 / 9.0 | < 1 |
+| `events update {deviceId:eq}` | 50,000 → 10 | 26.8 / 36.3 / 34.9 | < 1 |
+| `events delete {deviceId:eq,kind:eq}` | 49,755 → 0 | 25.8 / 23.8 / 25.7 | < 1 |
+| `events findAndModify {deviceId:eq} sort{ts:-1}` | 49,500 → 1 | 24.1 / 29.0 / 27.1 | < 1 |
+| `events count {kind:eq}` | 49,500 → 992 keys, 0 documents (COUNT_SCAN) | 18.0 / 21.7 / 24.1 | < 1 |
+| `events distinct deviceId {kind:eq}` | 49,500 → 99 (DISTINCT_SCAN) | 15.2 / 22.6 / 22.2 | < 1 |
 
 Every in-memory sort is gone, and a second analysis recommends nothing more.
 This is a **synthetic** workload built to have these problems. It shows the
@@ -289,8 +318,10 @@ includes some Docker Desktop VMs: use `MONGO_VERSION=8.2` locally if you hit it.
 Golden reports are refreshed with `go test ./internal/report -update`.
 
 Releases: pushing a `vX.Y.Z` tag runs the tests and GoReleaser, which builds
-static binaries for linux/darwin/windows × amd64/arm64 and creates a **draft**
-GitHub release with the archives and `checksums.txt`. Review it, then publish.
+static binaries for linux/darwin/windows × amd64/arm64, `.deb` and `.rpm`
+packages, and creates a **draft** GitHub release with them and `checksums.txt`.
+It also pushes the image `ghcr.io/anand-codes-with-ai/mongo-advisor:X.Y.Z`
+(and `latest`) right away. Review the draft, then publish.
 Every pull request also runs a snapshot build to keep the release config
 working.
 
