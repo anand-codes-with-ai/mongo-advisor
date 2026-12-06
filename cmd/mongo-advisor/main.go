@@ -53,6 +53,7 @@ func buildVersion(v, c, d string, bi *debug.BuildInfo) (string, string, string) 
 }
 
 const usage = `Usage:
+  mongo-advisor doctor [--uri URI] [--db NAME]... [--member HOST=ADDR]...
   mongo-advisor scan --uri URI [--db NAME]... [flags]
   mongo-advisor scan --log FILE [--log FILE]... [--uri URI] [flags]
 
@@ -66,8 +67,8 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-// run returns the process exit code: 0 ok, 1 runtime error, 2 usage error,
-// 3 a recommendation reached --fail-on.
+// run returns the process exit code: 0 ok, 1 runtime error (or doctor found a
+// problem), 2 usage error, 3 a recommendation reached --fail-on.
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprint(stderr, usage)
@@ -81,6 +82,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "scan":
 		return scan(args[1:], stdout, stderr)
+	case "doctor":
+		return doctor(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		fmt.Fprint(stdout, usage)
 		return 0
@@ -103,6 +106,8 @@ func scan(args []string, stdout, stderr io.Writer) int {
 	uri := fs.String("uri", "", "MongoDB connection URI: reads system.profile, or with --log only lists indexes (default: $MONGODB_URI)")
 	fs.Var(&logs, "log", "mongod logv2 file, directory, glob or - for stdin; gzip ok (repeatable)")
 	fs.Var(&dbs, "db", "database whose system.profile to read (repeatable; default: all with profiling on)")
+	remap := hostMap{}
+	fs.Var(remap, "member", "HOST=ADDR: dial replica set member HOST (as the set names it) at ADDR (repeatable)")
 	since := fs.String("since", "", "only operations at or after this time: RFC 3339 (2026-12-01T09:00:00Z) or a duration ago (24h)")
 	until := fs.String("until", "", "only operations before this time: RFC 3339 or a duration ago")
 	minWaste := fs.Int64("min-waste", analyze.DefaultOptions.MinWaste, "recommend for shapes averaging at least this many wasted reads per execution")
@@ -120,7 +125,7 @@ func scan(args []string, stdout, stderr io.Writer) int {
 	if *uri == "" {
 		*uri = os.Getenv("MONGODB_URI") // keeps the password out of shell history and ps
 	}
-	src := source{uri: *uri, dbs: dbs, maxShapes: *maxShapes}
+	src := source{uri: *uri, dbs: dbs, maxShapes: *maxShapes, remap: remap}
 	var err error
 	now := time.Now()
 	if src.since, err = parseWhen(*since, now); err != nil {
@@ -160,7 +165,7 @@ func scan(args []string, stdout, stderr io.Writer) int {
 
 	in, err := collect(src, analyze.Options{MinWaste: *minWaste, MinWindow: *minWindow})
 	if err != nil {
-		fmt.Fprintln(stderr, "scan:", redact(err.Error(), *uri))
+		fmt.Fprintln(stderr, "scan:", redact(err.Error(), *uri)+connectHint(err))
 		return 1
 	}
 	var buf bytes.Buffer
@@ -242,6 +247,16 @@ func expandLogs(args []string) ([]string, error) {
 	return out, nil
 }
 
+// connectHint suggests fixes when a server could not be reached.
+func connectHint(err error) string {
+	if !ingest.Unreachable(err) {
+		return ""
+	}
+	return "\nIf the replica set advertises names only the cluster resolves (Docker, Kubernetes), " +
+		"connect with ?directConnection=true and map each member with --member NAME=ADDR. " +
+		"mongo-advisor doctor checks the connection step by step."
+}
+
 // redact hides the URI password in msg: driver errors may quote the URI.
 func redact(msg, uri string) string {
 	_, rest, ok := strings.Cut(uri, "://")
@@ -269,7 +284,21 @@ type source struct {
 	uri          string
 	logs, dbs    []string
 	maxShapes    int
-	since, until time.Time // zero: unbounded
+	since, until time.Time         // zero: unbounded
+	remap        map[string]string // member name -> reachable address
+}
+
+// hostMap is a repeatable HOST=ADDR flag.
+type hostMap map[string]string
+
+func (m hostMap) String() string { return fmt.Sprint(map[string]string(m)) }
+func (m hostMap) Set(v string) error {
+	host, addr, ok := strings.Cut(v, "=")
+	if !ok || host == "" || addr == "" {
+		return fmt.Errorf("want HOST=ADDR, got %q", v)
+	}
+	m[host] = addr
+	return nil
 }
 
 // collect reads the workload, existing indexes and runs the analysis. With
@@ -354,7 +383,7 @@ func collect(src source, opts analyze.Options) (report.Input, error) {
 		return in, nil
 	}
 	reviewDBs := dbs // with --log, review every user database
-	stats, err := ingest.ReadIndexStats(ctx, uri, client, reviewDBs)
+	stats, err := ingest.ReadIndexStats(ctx, uri, client, reviewDBs, src.remap)
 	switch {
 	case errors.Is(err, ingest.ErrSharded):
 		return in, err
