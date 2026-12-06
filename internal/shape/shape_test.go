@@ -74,7 +74,13 @@ func TestNormalize(t *testing.T) {
 		{"sort kept in order", find(d("a", 1), d("z", int32(-1), "b", 1.0)), "db.c find {a:eq} sort{z:-1,b:1}"},
 		{"and flattened, best class wins", find(d("$and", A{d("a", d("$gt", 1)), d("a", 2, "b", 3)}), nil), "db.c find {a:eq,b:eq}"},
 		{"comment ignored", find(d("$comment", "x", "a", 1), nil), "db.c find {a:eq}"},
-		{"or unsupported", find(d("$or", A{d("a", 1), d("b", 1)}), nil), "db.c find unsupported($or)"},
+		{"or", find(d("$or", A{d("b", 1), d("a", 1)}), nil), "db.c find {} or[{a:eq}|{b:eq}]"},
+		{"or with outer fields and sort", find(d("t", 1, "$or", A{d("a", d("$gt", 1)), d("b", 1, "c", 1)}), d("z", -1)), "db.c find {t:eq} or[{a:range}|{b:eq,c:eq}] sort{z:-1}"},
+		{"or inside and", find(d("$and", A{d("t", 1), d("$or", A{d("a", 1), d("b", 1)})}), nil), "db.c find {t:eq} or[{a:eq}|{b:eq}]"},
+		{"one-branch or is plain", find(d("t", 1, "$or", A{d("a", 1)}), nil), "db.c find {a:eq,t:eq}"},
+		{"two ors unsupported", find(d("$and", A{d("$or", A{d("a", 1), d("b", 1)}), d("$or", A{d("c", 1), d("e", 1)})}), nil), "db.c find unsupported(more than one $or)"},
+		{"nested or unsupported", find(d("$or", A{d("a", 1), d("$or", A{d("b", 1), d("c", 1)})}), nil), "db.c find unsupported(nested $or)"},
+		{"nor unsupported", find(d("$nor", A{d("a", 1)}), nil), "db.c find unsupported($nor)"},
 		{"expr unsupported", find(d("$expr", d()), nil), "db.c find unsupported($expr)"},
 		{"sort meta unsupported", find(nil, d("s", d("$meta", "textScore"))), "db.c find unsupported(sort on s is not 1/-1)"},
 		{"agg match sort", agg(d("$match", d("a", 1)), d("$sort", d("b", -1)), d("$limit", 1)), "db.c aggregate {a:eq} sort{b:-1}"},
@@ -125,7 +131,7 @@ func TestGrouperMax(t *testing.T) {
 func TestGroupFixtures(t *testing.T) {
 	want := []string{
 		"advisor_test.orders aggregate {region:eq,status:eq} sort{total:-1}",
-		"advisor_test.orders find unsupported($or)",
+		"advisor_test.orders find {} or[{customerId:eq}|{region:eq}]",
 		"advisor_test.orders find {_id:eq,customerId:other}",
 		"advisor_test.orders find {createdAt:range,region:eq}",
 		"advisor_test.orders find {customerId:eq,status:eq}",
@@ -149,8 +155,10 @@ func TestGroupFixtures(t *testing.T) {
 	}
 	for _, v := range []string{"6.0", "7.0", "8.2"} {
 		want := want
+		want = slices.Clone(want)
+		slices.Sort(want)
 		if v == "8.2" { // bulkWrite delete statement
-			want = slices.Insert(slices.Clone(want), slices.Index(want, "m7.ev delete {dev:eq,kind:eq}")+1, "m7.ev delete {dev:eq}")
+			want = slices.Insert(want, slices.Index(want, "m7.ev delete {dev:eq,kind:eq}")+1, "m7.ev delete {dev:eq}")
 		}
 		for source, ops := range map[string][]ingest.Op{"log": logOps(t, v), "profile": profileOps(t, v)} {
 			var keys []string

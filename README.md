@@ -156,6 +156,10 @@ log took 15 s).
    index must have the query's collation (or, for a query without one, the
    collection default). A collated suggestion gets its own name, since the
    default one may be taken by the same keys without the collation.
+   For an `$or`, MongoDB uses indexes only when every branch has one, else it
+   scans the collection. So each branch, with the fields outside the `$or`,
+   gets its own ESR index; existing ones are reused and the missing ones are
+   suggested together, splitting the impact. One `$or` per query, not nested.
 6. **Merge.** Identical suggestions combine, and a shorter suggestion folds
    into a longer one that serves all its queries. Rank by total wasted reads.
    On a collection that recorded at least as many writes as reads and already
@@ -218,8 +222,8 @@ profile.
 
 Not supported:
 
-- `$or`, `$nor`, `$expr`, `$text`, `hint` and complex `$in` optimization
-  (reported as "not analyzed")
+- nested or multiple `$or`, `$nor`, `$expr`, `$text`, `hint` and complex
+  `$in` optimization (reported as "not analyzed")
 - multikey/array field subtleties
 - sharded clusters (mongos is rejected with an error)
 - any UI, daemon or automatic index changes

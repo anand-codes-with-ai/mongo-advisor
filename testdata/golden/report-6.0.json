@@ -345,11 +345,6 @@
   "already_indexed": [],
   "unsupported": [
     {
-      "shape": "advisor_test.orders find unsupported($or)",
-      "executions": 1,
-      "wasted_reads": 15
-    },
-    {
       "shape": "m6.items find unsupported(hint)",
       "executions": 1,
       "wasted_reads": 903
@@ -360,7 +355,7 @@
       "wasted_reads": 8
     }
   ],
-  "efficient_shapes": 5,
+  "efficient_shapes": 6,
   "index_review": null,
   "index_review_skipped": "needs --uri (listIndexes and $indexStats on every member)."
 }

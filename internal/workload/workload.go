@@ -119,6 +119,16 @@ var Scenarios = []Scenario{
 		},
 	},
 	{
+		Name:   "P_or",
+		Expect: "orders: $or of customerId and region+createdAt range, COLLSCAN; each branch is served by an index already recommended (A+D's, C's): no extra index",
+		run: func(ctx context.Context, db *mongo.Database, r *rand.Rand) error {
+			return find(ctx, db.Collection("orders"), "P_or", bson.D{{Key: "$or", Value: bson.A{
+				bson.D{{Key: "customerId", Value: r.IntN(numCustomer)}},
+				bson.D{{Key: "region", Value: pick(r, regions)}, {Key: "createdAt", Value: bson.D{{Key: "$gt", Value: epoch.Add(360 * 24 * time.Hour)}}}},
+			}}}, nil, 0)
+		},
+	},
+	{
 		Name:   "K_update",
 		Expect: "events: updateMany by deviceId, COLLSCAN; served by {deviceId: 1, kind: 1} (from L)",
 		run: func(ctx context.Context, db *mongo.Database, r *rand.Rand) error {

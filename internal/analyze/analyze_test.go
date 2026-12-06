@@ -1,6 +1,7 @@
 package analyze
 
 import (
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -113,7 +114,7 @@ func TestAnalyzeThresholdAndExisting(t *testing.T) {
 		sh(d("b", 1), nil, 10, 10*100+10, 10), // exactly 100: qualifies
 		sh(d("c", 1), d("s", 1), 10, 10, 10),  // no waste, but in-memory sort
 		sh(d("e", 1), nil, 10, 100000, 10),    // existing index serves it
-		sh(d("$or", bson.A{d("x", 1)}), nil, 1, 1000, 0),
+		sh(d("$nor", bson.A{d("x", 1)}), nil, 1, 1000, 0),
 	}
 	shapes[2].SortStages = 10
 	existing := map[string][]ingest.Index{
@@ -254,10 +255,10 @@ func TestAnalyzeFixture(t *testing.T) {
 	if res.Recommendations[0].Impact != (200000-25)+(40105-6) {
 		t.Errorf("A+D impact = %d", res.Recommendations[0].Impact)
 	}
-	// Unsupported: U_or, I_hint, W_update_hint. Efficient adds both R_regex
-	// (89 wasted each) and W_fam_remove (10).
-	if len(res.Unsupported) != 3 || res.Efficient != 5 || len(res.AlreadyIndexed) != 0 {
-		t.Errorf("unsupported %d efficient %d alreadyIndexed %d, want 3, 5, 0",
+	// Unsupported: I_hint, W_update_hint. Efficient: U_or (15 wasted), both
+	// R_regex (89 each) and W_fam_remove (10).
+	if len(res.Unsupported) != 2 || res.Efficient != 6 || len(res.AlreadyIndexed) != 0 {
+		t.Errorf("unsupported %d efficient %d alreadyIndexed %d, want 2, 6, 0",
 			len(res.Unsupported), res.Efficient, len(res.AlreadyIndexed))
 	}
 }
@@ -329,5 +330,54 @@ func TestWriteLoadNote(t *testing.T) {
 	}
 	if note(5, five[:4]) {
 		t.Error("4 indexes: no note expected")
+	}
+}
+
+func TestOr(t *testing.T) {
+	or := func(filter bson.D, sort bson.D) shape.Shape {
+		return sh(filter, sort, 10, 10000, 10)
+	}
+	recs := func(s shape.Shape, existing ...string) (got []string, res Result) {
+		var ixs []ingest.Index
+		for i, k := range existing {
+			ixs = append(ixs, ingest.Index{Name: fmt.Sprint("ix", i), Keys: keys(t, k)})
+		}
+		res = Analyze([]shape.Shape{s}, map[string][]ingest.Index{"db.c": ixs}, nil, DefaultOptions)
+		for _, r := range res.Recommendations {
+			got = append(got, ingest.KeysString(r.Keys))
+		}
+		slices.Sort(got)
+		return got, res
+	}
+
+	// Outer equality and the sort go into every branch index.
+	s := or(d("t", 1, "$or", bson.A{d("a", 1), d("b", d("$gt", 1))}), d("z", -1))
+	got, res := recs(s)
+	if want := []string{"{ a: 1, t: 1, z: -1 }", "{ t: 1, z: -1, b: 1 }"}; !slices.Equal(got, want) {
+		t.Errorf("both missing: %q, want %q", got, want)
+	}
+	if res.Recommendations[0].Impact != 9990/2 || !strings.HasPrefix(res.Recommendations[0].Notes[0], "$or: ") {
+		t.Errorf("impact %d notes %q", res.Recommendations[0].Impact, res.Recommendations[0].Notes)
+	}
+
+	// One branch already indexed: only the other is recommended, the note names the existing one.
+	got, res = recs(s, "_id: 1", "t: 1, a: 1, z: -1")
+	if want := []string{"{ t: 1, z: -1, b: 1 }"}; !slices.Equal(got, want) {
+		t.Errorf("one missing: %q, want %q", got, want)
+	}
+	if n := res.Recommendations[0].Notes[0]; !strings.Contains(n, "(exists: ix1)") || res.Recommendations[0].Impact != 9990 {
+		t.Errorf("note %q impact %d", n, res.Recommendations[0].Impact)
+	}
+
+	// Every branch indexed: already indexed, nothing recommended.
+	got, res = recs(s, "t: 1, a: 1, z: -1", "t: 1, z: -1, b: 1")
+	if len(got) != 0 || len(res.AlreadyIndexed) != 1 {
+		t.Errorf("all indexed: recs %q alreadyIndexed %d", got, len(res.AlreadyIndexed))
+	}
+
+	// A branch with nothing to index makes the $or unindexable.
+	got, res = recs(or(d("$or", bson.A{d("a", 1), d("b", d("$ne", 1))}), nil))
+	if len(got) != 0 || len(res.Unsupported) != 1 || res.Unsupported[0].Unsupported != "$or branch with no indexable field" {
+		t.Errorf("unindexable branch: recs %q unsupported %+v", got, res.Unsupported)
 	}
 }
