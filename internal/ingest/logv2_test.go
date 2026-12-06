@@ -95,7 +95,7 @@ func TestOpenLogGzip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(t.TempDir(), "mongod.log.gz")
+	path := filepath.Join(t.TempDir(), "mongod.log.2") // rotated: gzip found by magic bytes, not name
 	var buf bytes.Buffer
 	zw := gzip.NewWriter(&buf)
 	_, _ = zw.Write(plain)
@@ -192,5 +192,25 @@ func checkWrites(t *testing.T, v string, ops []Op, st Stats) {
 		if op.DB == "m7" && op.Cmd == "update" && lookup(op.Filter, "dev") == int32(7) && op.NReturned != 10 {
 			t.Errorf("updateMany matched %d, want 10", op.NReturned)
 		}
+	}
+}
+
+// TestPrefixedLines reads lines with a timestamp prefix, as kubectl logs
+// --timestamps and docker logs -t write them.
+func TestPrefixedLines(t *testing.T) {
+	plain, err := os.ReadFile(filepath.Join("..", "..", "testdata", "logv2", "mongod-8.2.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for _, l := range strings.SplitAfter(string(plain), "\n") {
+		if l != "" {
+			b.WriteString("2026-12-06T10:00:00.123456789Z " + l)
+		}
+	}
+	var st Stats
+	n := 0
+	if err := ReadLog(strings.NewReader(b.String()), &st, func(Op) { n++ }); err != nil || n != wantOps("8.2") {
+		t.Errorf("prefixed: %d ops, err %v, skipped %v", n, err, st.Skipped)
 	}
 }

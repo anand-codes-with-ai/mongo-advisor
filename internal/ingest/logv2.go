@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"runtime"
-	"strings"
 	"sync"
 	"time"
 
@@ -47,16 +46,24 @@ type logAttr struct {
 	ResolvedViews      bson.RawValue `bson:"resolvedViews"` // set for views and time-series collections
 }
 
-// OpenLog opens a log file, transparently decompressing names ending in .gz.
+// OpenLog opens a log file, or stdin for "-", decompressing gzip (by its
+// magic bytes, so rotated .gz files and piped archives both work).
 func OpenLog(path string) (io.ReadCloser, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
+	var f io.ReadCloser = os.Stdin
+	if path != "-" {
+		var err error
+		if f, err = os.Open(path); err != nil {
+			return nil, err
+		}
 	}
-	if !strings.HasSuffix(path, ".gz") {
-		return f, nil
+	br := bufio.NewReaderSize(f, 1<<20)
+	if magic, _ := br.Peek(2); len(magic) < 2 || magic[0] != 0x1f || magic[1] != 0x8b {
+		return struct {
+			io.Reader
+			io.Closer
+		}{br, f}, nil
 	}
-	zr, err := gzip.NewReader(f)
+	zr, err := gzip.NewReader(br)
 	if err != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("%s: %w", path, err)
@@ -153,6 +160,11 @@ func readSlowLines(r io.Reader, out chan<- [][]byte) error {
 }
 
 func parseSlowQuery(line []byte, st *Stats) (Op, bool) {
+	// Tolerate a prefix before the JSON, as `kubectl logs --timestamps` or
+	// `docker logs -t` add.
+	if i := bytes.IndexByte(line, '{'); i > 0 {
+		line = line[i:]
+	}
 	var l logLine
 	if err := bson.UnmarshalExtJSON(bytes.TrimSpace(line), false, &l); err != nil {
 		st.Records++
